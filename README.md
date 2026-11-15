@@ -1,5 +1,7 @@
 # Bloodframe
 
+**Bloodframe 2.0 experimental:** an opt-in Android ARM64 runtime now executes the released MAKO-FG V1.24 learned blend with Bloodframe's independently implemented motion estimation. It needs no Lossless.dll. This is not the official MAKO-FG runtime; its motion/HUD/thin-object behavior is not reproduced, and Android device validation is pending. See [Android MAKO-FG integration, builds and limitations](docs/MAKO_FG_ANDROID.md). The existing LSFG backend described below remains available through its original C API.
+
 Bloodframe runs **Lossless Scaling Frame Generation 3.1** on Android, on top of Vulkan. It is a single
 shared library, `libbloodframe.so`, that a native Android (Bionic) process loads to turn the frames it
 renders into more frames (2x, 3x, 4x): the host hands it each real frame as an `AHardwareBuffer`, and gets

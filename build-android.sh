@@ -11,9 +11,9 @@
 #   --build-dir  the CMake build tree (default DIR/bloodframe-build)
 #   --jobs       parallel jobs (default: the number of CPUs)
 #
-# Needs git (submodules: pe-parse, volk; dxbc is vendored in thirdparty/dxbc), cmake >= 3.18 and ninja. Run it under `nice` if the
+# Needs git (submodules: pe-parse, volk; dxbc is vendored in thirdparty/dxbc), cmake >= 3.18, ninja and host glslangValidator. Run it under `nice` if the
 # machine should stay responsive. The shaders are not part of the build: they come from the user's own
-# Lossless.dll at run time.
+# Lossless.dll at run time for LSFG; experimental MAKO-FG reads a separate verified model directory.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 src=$PWD

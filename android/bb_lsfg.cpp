@@ -8,6 +8,7 @@
 // into the input buffer, ownership transfers, showing the outputs) is the host's
 // job; the layer's adaptive scheduler, Adreno workarounds and config file are not needed.
 #include "bb_lsfg.h"
+#include "bb_mako.hpp"
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "bb_spirv.hpp"
 #include "extract/extract.hpp"
@@ -32,6 +34,7 @@ namespace {
 
 std::mutex g_mutex;
 bool g_initialized = false;
+int g_backend = BB_LSFG_BACKEND_LSFG;
 bool g_performance = false;
 BbLsfgConfig g_config{};
 std::string g_dll_path;
@@ -176,11 +179,12 @@ uint64_t ahb_usage(bool output) {
 
 extern "C" {
 
-int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t err_len) {
+static int init_backend(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t err_len,
+                        int backend, const char* model_path) {
     std::scoped_lock lock{g_mutex};
     try {
         if (config == nullptr || config->vk_get_instance_proc_addr == nullptr ||
-            config->dll_path == nullptr || config->generation_count < 1 ||
+            (backend == BB_LSFG_BACKEND_LSFG && config->dll_path == nullptr) || config->generation_count < 1 ||
             config->generation_count > 3 || !(config->flow_scale >= 0.25F && config->flow_scale <= 1.0F)) {
             set_error(err, err_len, "bb_lsfg_init: invalid configuration");
             return -1;
@@ -190,6 +194,15 @@ int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t
             return -1;
         }
         g_config = *config;
+        if (backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
+            g_diag = BbMako::initialize(*config, model_path, info);
+            g_backend = backend;
+            g_reason = "experimental independent motion + MAKO-FG V1.24 learned blend; FP32, blocking sync";
+            g_initialized = true;
+            __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe 2.0: %s", g_reason.c_str());
+            return 0;
+        }
+        g_backend = BB_LSFG_BACKEND_LSFG;
         g_dll_path = config->dll_path;
         g_config.dll_path = g_dll_path.c_str();
         g_performance = config->performance != 0;
@@ -227,6 +240,25 @@ int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t
     return -1;
 }
 
+int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t err_len) {
+    return init_backend(config, info, err, err_len, BB_LSFG_BACKEND_LSFG, nullptr);
+}
+
+int bb_lsfg_init_v2(const BbLsfgConfigV2* config, BbLsfgInfo* info, char* err, size_t err_len) {
+    if (config == nullptr || config->struct_size != sizeof(BbLsfgConfigV2) ||
+        config->version != BB_LSFG_CONFIG_VERSION || config->reserved != 0 ||
+        (config->backend != BB_LSFG_BACKEND_LSFG && config->backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL)) {
+        set_error(err, err_len, "bb_lsfg_init_v2: invalid version, size, or backend");
+        return -1;
+    }
+    return init_backend(&config->config, info, err, err_len, config->backend, config->model_path);
+}
+
+int bb_lsfg_backend(void) {
+    std::scoped_lock lock{g_mutex};
+    return g_initialized ? g_backend : -1;
+}
+
 int bb_lsfg_create_context(struct AHardwareBuffer* in0, struct AHardwareBuffer* in1,
                            struct AHardwareBuffer* const* outs, uint32_t out_count, uint32_t width,
                            uint32_t height, int32_t format, char* err, size_t err_len) {
@@ -241,6 +273,8 @@ int bb_lsfg_create_context(struct AHardwareBuffer* in0, struct AHardwareBuffer* 
             set_error(err, err_len, "bb_lsfg_create_context: invalid buffers");
             return -1;
         }
+        if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL)
+            return BbMako::create(in0, in1, outs, out_count, width, height, format);
         // After the last context was deleted the runtime was torn down: start it again.
         start_runtime();
         const std::vector<AHardwareBuffer*> outputs(outs, outs + out_count);
@@ -282,8 +316,13 @@ int bb_lsfg_present(int ctx, int in_sem_fd, uint32_t count, BbLsfgPresent* out, 
     }
     try {
         if (!g_initialized || out == nullptr || count > static_cast<uint32_t>(g_config.generation_count)) {
+            if (in_sem_fd >= 0) close(in_sem_fd);
             set_error(err, err_len, "bb_lsfg_present: invalid call");
             return -1;
+        }
+        if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
+            BbMako::present(ctx, in_sem_fd, count);
+            return 0; // synchronous completion: all fds are -1 and gpu_synced is zero
         }
         // The input semaphore is a sync file (or -1, already signaled); the framegen imports it.
         constexpr auto handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -310,6 +349,8 @@ int bb_lsfg_wait(int ctx, uint64_t timeout_ns) {
         if (!g_initialized) {
             return -1;
         }
+        if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL)
+            return BbMako::wait(ctx, timeout_ns) ? 0 : -1;
         const bool done = g_performance ? LSFG_3_1P::waitContext(ctx, timeout_ns)
                                         : LSFG_3_1::waitContext(ctx, timeout_ns);
         return done ? 0 : -1;
@@ -322,6 +363,10 @@ void bb_lsfg_destroy_context(int ctx) {
     std::scoped_lock lock{g_mutex};
     try {
         if (!g_initialized) {
+            return;
+        }
+        if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
+            BbMako::destroy(ctx);
             return;
         }
         if (g_performance) {
@@ -337,7 +382,8 @@ void bb_lsfg_shutdown(void) {
     std::scoped_lock lock{g_mutex};
     try {
         if (g_initialized) {
-            finalize_runtime();
+            if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) BbMako::shutdown();
+            else finalize_runtime();
         }
     } catch (...) {
     }
@@ -349,7 +395,7 @@ int bb_lsfg_precision(char* reason, size_t len) {
     if (reason != nullptr && len > 0) {
         std::snprintf(reason, len, "%s", g_reason.c_str());
     }
-    return g_initialized && g_set == SetFp16Spirv ? 1 : 0;
+    return g_initialized && g_backend == BB_LSFG_BACKEND_LSFG && g_set == SetFp16Spirv ? 1 : 0;
 }
 
 int bb_lsfg_shader_set(char* reason, size_t len) {
@@ -357,7 +403,8 @@ int bb_lsfg_shader_set(char* reason, size_t len) {
     if (reason != nullptr && len > 0) {
         std::snprintf(reason, len, "%s", g_reason.c_str());
     }
-    return g_initialized ? static_cast<int>(g_set) : -1;
+    if (!g_initialized) return -1;
+    return g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL ? BB_LSFG_SET_MAKO_EXPERIMENTAL : static_cast<int>(g_set);
 }
 
 int bb_lsfg_diagnostics(char* buf, size_t len) {
@@ -368,6 +415,12 @@ int bb_lsfg_diagnostics(char* buf, size_t len) {
     if (!g_initialized) {
         std::snprintf(buf, len, "not initialized");
         return -1;
+    }
+    if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
+        std::snprintf(buf, len, "backend=mako-experimental model=MAKO-FG-1.24-blend motion=bloodframe-block-search "
+            "driver=\"%s\" ahb_transport=%s sync_path=host precision=fp32 official_runtime=0 hdr=0",
+            g_diag.driverName.c_str(), LSFG::ahbTransportModeName(g_diag.ahbTransportMode));
+        return 0;
     }
     const auto& d = g_diag;
     std::snprintf(buf, len,

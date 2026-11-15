@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.18)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(bloodframe-mako-tests LANGUAGES C CXX)
+  set(CMAKE_CXX_STANDARD 20)
+  add_subdirectory(../thirdparty/volk volk)
+  enable_testing()
+  set(BLOODFRAME_MAKO_TESTS ON)
+endif()
+# A host executable is needed even when cross-compiling for Android.
+find_program(BLOODFRAME_GLSLANG NAMES glslangValidator glslang NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/motion.spv" "${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp"
+  COMMAND "${BLOODFRAME_GLSLANG}" -V --target-env vulkan1.1 "${CMAKE_CURRENT_SOURCE_DIR}/motion.comp" -o "${CMAKE_CURRENT_BINARY_DIR}/motion.spv"
+  COMMAND "${CMAKE_COMMAND}" -DINPUT=${CMAKE_CURRENT_BINARY_DIR}/motion.spv -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake"
+  DEPENDS motion.comp embed_shader.cmake VERBATIM)
+add_library(bloodframe-mako STATIC runtime.cpp "${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp")
+target_compile_features(bloodframe-mako PUBLIC cxx_std_20)
+target_include_directories(bloodframe-mako PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(bloodframe-mako PUBLIC volk)
+if(BLOODFRAME_MAKO_TESTS)
+  add_executable(mako-model-test tests/model_test.cpp)
+  target_link_libraries(mako-model-test PRIVATE bloodframe-mako)
+  add_test(NAME mako-model COMMAND mako-model-test "${BLOODFRAME_MAKO_MODEL}")
+  add_executable(mako-gpu-test tests/gpu_test.cpp)
+  target_link_libraries(mako-gpu-test PRIVATE bloodframe-mako)
+  add_test(NAME mako-gpu COMMAND mako-gpu-test "${BLOODFRAME_MAKO_MODEL}")
+endif()

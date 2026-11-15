@@ -7,7 +7,7 @@
 # Either as a top-level project (cmake -S android) or through the root CMakeLists.txt's option
 # (cmake -S . -DBLOODFRAME=ON); build-android.sh does the NDK cross build.
 cmake_minimum_required(VERSION 3.18)
-project(bloodframe LANGUAGES C CXX)
+project(bloodframe VERSION 2.0.0 LANGUAGES C CXX)
 
 # The fork's source tree: the repository root.
 if(NOT LSFG_SRC)
@@ -34,6 +34,7 @@ add_subdirectory(${LSFG_SRC}/thirdparty/dxbc dxbc EXCLUDE_FROM_ALL)
 add_subdirectory(${LSFG_SRC}/thirdparty/pe-parse/pe-parser-library pe-parse EXCLUDE_FROM_ALL)
 add_subdirectory(${LSFG_SRC}/thirdparty/volk volk EXCLUDE_FROM_ALL)
 add_subdirectory(${LSFG_SRC}/framegen framegen EXCLUDE_FROM_ALL)
+add_subdirectory(${LSFG_SRC}/mako mako EXCLUDE_FROM_ALL)
 
 # framegen/v3.1*_src/context.cpp call close() before their <unistd.h>; libc++ of the NDK does not
 # bring it in.
@@ -41,6 +42,7 @@ target_compile_options(lsfg-vk-framegen PRIVATE -include unistd.h)
 
 add_library(bloodframe SHARED
   bb_lsfg.cpp
+  bb_mako.cpp
   bb_spirv.cpp
   ${LSFG_SRC}/src/extract/extract.cpp
   ${LSFG_SRC}/src/extract/trans.cpp)
@@ -50,9 +52,17 @@ set_target_properties(bloodframe PROPERTIES
   CXX_STANDARD_REQUIRED ON)
 target_include_directories(bloodframe PRIVATE ${LSFG_SRC}/include)
 # nativewindow: AHardwareBuffer (not libandroid.so, which pulls in the framework); log: logcat.
-target_link_libraries(bloodframe PRIVATE lsfg-vk-framegen pe-parse dxbc volk nativewindow log)
+target_link_libraries(bloodframe PRIVATE bloodframe-mako lsfg-vk-framegen pe-parse dxbc volk nativewindow log)
 # Only the C API leaves the library; the static archives' symbols stay inside (volk's global
 # vkCreateInstance etc. must not interpose on anything).
 target_link_options(bloodframe PRIVATE
   -Wl,--exclude-libs,ALL
   -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/bb_lsfg.map)
+
+option(BLOODFRAME_BUILD_SMOKE "Build the on-device MAKO AHardwareBuffer smoke test" OFF)
+if(BLOODFRAME_BUILD_SMOKE)
+  add_executable(bloodframe-mako-smoke tests/mako_smoke.cpp)
+  target_compile_features(bloodframe-mako-smoke PRIVATE cxx_std_20)
+  target_include_directories(bloodframe-mako-smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(bloodframe-mako-smoke PRIVATE bloodframe nativewindow vulkan)
+endif()

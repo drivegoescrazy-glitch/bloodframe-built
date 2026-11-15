@@ -1,0 +1,107 @@
+# Bloodframe 2.0: experimental MAKO-FG backend
+
+Bloodframe 2.0 adds an Android ARM64 Vulkan runtime that executes the released MAKO-FG V1.24 learned blend with independently implemented motion estimation. It does not use or reproduce the official MAKO-FG runtime. The existing LSFG 3.1 backend and `bb_lsfg_init` ABI remain available.
+
+This is an experimental integration, not an official MAKO-FG port or a production-quality replacement. It builds for Android; the compute path has been exercised on a desktop AMD Vulkan GPU. Android `AHardwareBuffer` transport and actual game performance still require on-device verification. The LSFG hardware results in the main README apply to LSFG, not this backend.
+
+## What runs
+
+- The 211 original learned blend weights and the original `transport.spv` synthesis shader from MAKO-FG V1.24. Their exact SHA-256 hashes are checked at initialization.
+- Bloodframe's new block-motion search, coarse displacement enumeration and subpixel refinement (`mako/motion.comp`), producing two backward-warp vectors and an equal-visibility prior for each output time.
+- Bloodframe's Vulkan dispatch, storage buffers, descriptor sets, per-output guidance barriers and completion fence (`mako/runtime.cpp`). The released shader consumes guidance and the original weights to synthesize each output from the two real frames.
+- The existing host-driver instance/device identity selection and AHB import wrappers, with new direct/copy transport orchestration (`android/bb_mako.cpp`). Imported images use the same `VK_QUEUE_FAMILY_EXTERNAL` ownership convention as the existing Bloodframe backend; the host must use matching releases/acquires and GENERAL layouts.
+
+MAKO-FG's official motion search, HUD maps, thin-object handling, scene-cut logic and motion-reuse modes are unpublished and are not implemented here. The HUD and occlusion maps supplied to the released shader are zero, explicitly disabling those heuristics. `ops.spv` and `mixture.spv` are retained as original package files but are not dispatched; this path directly uses the released transport shader's fused learned blend. Repeated textures, occlusions, rapid motion, scene cuts and HUDs can produce artifacts. The sparse block grid is distinct from the official runtime's analysis geometry.
+
+## Supported interface
+
+SDR RGBA8 (`shared_format=37`), FP32, 2×–4× output, flow scale 0.25–1.0, dimensions 2–8192 with at most 8,294,400 pixels. Odd dimensions are supported. `performance=1` narrows the displacement search to two grid cells; zero searches four. This is not MAKO-FG's official Performance mode. `fp16` is ignored and `bb_lsfg_precision` reports zero. HDR and RGBA16F are rejected explicitly.
+
+The initial synchronization path is blocking: `sync_fd_ok=0`, input sync files are consumed and waited on the CPU, and successful `present` returns after GPU completion with all output descriptors set to `-1` and `gpu_synced=0`. Normal input and GPU batch waits have a five-second timeout. A failed submitted batch makes the context unusable; destroy it before retrying. Destruction must retain GPU resources until submitted work completes or the device reports loss, so cleanup can wait longer. `bb_lsfg_wait` uses the requested timeout on the context's fence.
+
+Input buffers alternate: the first present uses `in0`, the next `in1`, then `in0`, and so on. The first present uses its current frame as both endpoints. A zero-output present still consumes the input dependency and advances that alternation. Partial batches use `time=(i+1)/(count+1)`, matching the existing C API's generated count. The host continues to own presentation and buffer reuse; wait for its own previous reads before handing outputs back to Bloodframe.
+
+## Fetch the model
+
+```sh
+python scripts/fetch_mako_model.py --out out/mako-fg
+```
+
+The downloader uses immutable Hugging Face revision `18d7d690515a658c993f84029b245cb710cb83f2`, verifies every file against `mako/release.json`, and retains the original licence. The files remain external to the library and are ignored by Git under `out/`. No official runtime binary, x86 emulation, Lossless.dll, extracted Lossless shaders or GPL MAKO Renderer code is needed for the experimental backend.
+
+Attribution: **MAKO FG by Eugenio Segala**. The released weights and shaders are unchanged and are subject to [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and the original release's non-commercial conditions. Bloodframe's independent runtime code is MIT; using or distributing it with these model files does not remove the model's restrictions. Keep `mako-fg/LICENSE` with the model. [Upstream model card](https://github.com/eugeniosegala/MAKO/blob/main/engine/docs/mako-fg/MODEL_CARD.md).
+
+## Build
+
+Requires NDK r27 or newer, CMake 3.18+, Ninja, and a **host** `glslangValidator` on PATH. The motion shader is compiled during the build and embedded; the MAKO-FG model remains external. Fetch the existing pe-parse and volk submodules first.
+
+Linux:
+
+```sh
+./build-android.sh --ndk /path/to/android-ndk --api 30
+```
+
+Windows PowerShell, with CMake, Ninja and glslangValidator on PATH:
+
+```powershell
+./build-android.ps1 -Ndk /path/to/android-ndk-r29
+```
+
+Or use CMake directly on either platform:
+
+```sh
+git submodule update --init -- thirdparty/pe-parse thirdparty/volk
+cmake -S . -B out/android-build -G Ninja -DBLOODFRAME=ON -DBUILD_TESTING=OFF -DBLOODFRAME_BUILD_SMOKE=ON -DCMAKE_TOOLCHAIN_FILE=/path/to/android-ndk/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release
+cmake --build out/android-build --target bloodframe bloodframe-mako-smoke -j 8
+python scripts/package_bloodframe.py --library out/android-build/android/libbloodframe.so --ndk /path/to/android-ndk --model-release out/mako-fg --smoke out/android-build/android/bloodframe-mako-smoke
+```
+
+The package contains the stripped `lib/arm64-v8a/libbloodframe.so`, required `libc++_shared.so`, C API header, on-device smoke executable, external model directory, all linked dependency licences, original model licence and a SHA-256 manifest. Native builds without the experimental backend still require the updated build inputs; runtime model use is opt-in.
+
+## Host integration
+
+Existing hosts continue to call `bb_lsfg_init` for LSFG. An updated host resolves the additional `bb_lsfg_init_v2` symbol with `dlsym` and initializes this configuration instead. Do not append fields to the old `BbLsfgConfig` or call the old init with a null DLL path.
+
+```cpp
+BbLsfgConfigV2 v2{};
+v2.struct_size = sizeof(v2);
+v2.version = BB_LSFG_CONFIG_VERSION;
+v2.backend = BB_LSFG_BACKEND_MAKO_EXPERIMENTAL;
+v2.config = host_config; // host vkGetInstanceProcAddr and physical device/driver UUIDs
+v2.config.dll_path = nullptr;
+v2.config.shared_format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+v2.config.hdr = 0;
+v2.config.flow_scale = 0.5f;
+v2.config.performance = 1;
+v2.config.generation_count = 1; // 2x
+v2.config.fp16 = 0;
+v2.model_path = "/absolute/app/files/mako-fg/model";
+BbLsfgInfo info{};
+char error[1024]{};
+int result = bb_lsfg_init_v2(&v2, &info, error, sizeof(error));
+```
+
+Use the returned input/output AHB usage flags to allocate two input and `generation_count` distinct output buffers. Then use the existing `bb_lsfg_create_context`, `present`, `wait`, `destroy_context` and `shutdown` functions. Model path strings need only survive initialization. Do not switch backends while initialized. Diagnostics identify `backend=mako-experimental` and `official_runtime=0`; `bb_lsfg_shader_set` returns `BB_LSFG_SET_MAKO_EXPERIMENTAL` (3).
+
+## Verify
+
+Portable compute tests (Vulkan headers, a native C++20 compiler and Vulkan GPU required):
+
+```sh
+cmake -S mako -B out/mako-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLOODFRAME_MAKO_MODEL=/absolute/path/out/mako-fg/model
+cmake --build out/mako-host
+ctest --test-dir out/mako-host --output-on-failure
+```
+
+If Vulkan headers are not installed system-wide, pass `-DVULKAN_HEADERS_INSTALL_DIR=/path/to/Vulkan-Headers`. Do not use the entire Android sysroot as a host include directory. Tests compare the actual released GPU blend against an independently evaluated CPU network, distinguish it from a crossfade, check unchanged/endpoint frames, translation against ground truth, three outputs, history-only calls, repeated batches, reduced flow, odd extents and rejected timestamps. Package tests check the weight format, SHA-256 vectors and altered inputs. Desktop tests do not establish Android driver compatibility or game quality.
+
+On an Android device, copy the package's libraries and smoke executable into a test folder beside `mako-fg/`, then run:
+
+```sh
+chmod +x bloodframe-mako-smoke
+LD_LIBRARY_PATH=. ./bloodframe-mako-smoke ./mako-fg/model
+```
+
+The executable checks real AHB import/output, static pixel fidelity, history/partial/full batches, context recreation, fd ownership on failure and shutdown/reinitialization. A device that cannot allocate AHBs with CPU access and the reported GPU usage may need a GPU-only host harness. This smoke test uses the system Vulkan loader; testing a custom Turnip build additionally requires the game's real host entry point.
+
+No Android device run has been recorded for this implementation. Before enabling it for users, test actual gameplay on the target Adreno/Mali driver, inspect scene cuts and HUDs, measure sustained GPU time/memory/thermal behavior, and verify presentation ownership with the host. The synthetic desktop translation result is not evidence of production game quality or official MAKO-FG equivalence.
