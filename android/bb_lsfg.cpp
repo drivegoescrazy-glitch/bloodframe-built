@@ -35,6 +35,7 @@ namespace {
 std::mutex g_mutex;
 bool g_initialized = false;
 int g_backend = BB_LSFG_BACKEND_LSFG;
+bool g_legacy_entry = false; // started through bb_lsfg_init: the host knows only the first three shader sets
 bool g_performance = false;
 BbLsfgConfig g_config{};
 std::string g_dll_path;
@@ -197,7 +198,7 @@ static int init_backend(const BbLsfgConfig* config, BbLsfgInfo* info, char* err,
         if (backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
             g_diag = BbMako::initialize(*config, model_path, info);
             g_backend = backend;
-            g_reason = "experimental independent motion + MAKO-FG V1.24 learned blend; FP32, blocking sync";
+            g_reason = BbMako::reason();
             g_initialized = true;
             __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe 2.0: %s", g_reason.c_str());
             return 0;
@@ -321,8 +322,9 @@ int bb_lsfg_present(int ctx, int in_sem_fd, uint32_t count, BbLsfgPresent* out, 
             return -1;
         }
         if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
-            BbMako::present(ctx, in_sem_fd, count);
-            return 0; // synchronous completion: all fds are -1 and gpu_synced is zero
+            // Sync files when the device has them (gpu_synced 1); otherwise the call waited.
+            BbMako::present(ctx, in_sem_fd, count, out);
+            return 0;
         }
         // The input semaphore is a sync file (or -1, already signaled); the framegen imports it.
         constexpr auto handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -382,6 +384,7 @@ void bb_lsfg_shutdown(void) {
     std::scoped_lock lock{g_mutex};
     try {
         if (g_initialized) {
+            g_legacy_entry = false;
             if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) BbMako::shutdown();
             else finalize_runtime();
         }
@@ -390,21 +393,36 @@ void bb_lsfg_shutdown(void) {
     g_initialized = false;
 }
 
+// The MAKO backend's text follows what runs (a context can fall back from FP16 to FP32 passes).
+static const std::string& current_reason() {
+    if (g_initialized && g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
+        g_reason = BbMako::reason();
+    }
+    return g_reason;
+}
+
 int bb_lsfg_precision(char* reason, size_t len) {
     std::scoped_lock lock{g_mutex};
     if (reason != nullptr && len > 0) {
-        std::snprintf(reason, len, "%s", g_reason.c_str());
+        std::snprintf(reason, len, "%s", current_reason().c_str());
     }
-    return g_initialized && g_backend == BB_LSFG_BACKEND_LSFG && g_set == SetFp16Spirv ? 1 : 0;
+    if (!g_initialized) return 0;
+    // MAKO: 1 means Bloodframe's analysis passes run FP16; the released blend is FP32 either way.
+    if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) return BbMako::half() ? 1 : 0;
+    return g_set == SetFp16Spirv ? 1 : 0;
 }
 
 int bb_lsfg_shader_set(char* reason, size_t len) {
     std::scoped_lock lock{g_mutex};
     if (reason != nullptr && len > 0) {
-        std::snprintf(reason, len, "%s", g_reason.c_str());
+        std::snprintf(reason, len, "%s", current_reason().c_str());
     }
     if (!g_initialized) return -1;
-    return g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL ? BB_LSFG_SET_MAKO_EXPERIMENTAL : static_cast<int>(g_set);
+    if (g_backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) return static_cast<int>(g_set);
+    // A host that started through the legacy init knows sets 0..2 only and would name any other
+    // value "DXBC (translated)". The blend, most of the work, is full-precision SPIR-V; the reason
+    // text says what FP16 covers.
+    return g_legacy_entry ? BB_LSFG_SET_FP32_SPIRV : BB_LSFG_SET_MAKO_EXPERIMENTAL;
 }
 
 int bb_lsfg_diagnostics(char* buf, size_t len) {
@@ -417,9 +435,10 @@ int bb_lsfg_diagnostics(char* buf, size_t len) {
         return -1;
     }
     if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) {
-        std::snprintf(buf, len, "backend=mako-experimental model=MAKO-FG-1.24-blend motion=bloodframe-block-search "
-            "driver=\"%s\" ahb_transport=%s sync_path=host precision=fp32 official_runtime=0 hdr=0",
-            g_diag.driverName.c_str(), LSFG::ahbTransportModeName(g_diag.ahbTransportMode));
+        std::snprintf(buf, len, "backend=mako-experimental model=MAKO-FG-1.24-blend motion=bloodframe-pyramid-search "
+            "driver=\"%s\" ahb_transport=%s sync_path=%s precision=%s official_runtime=0 hdr=0",
+            g_diag.driverName.c_str(), LSFG::ahbTransportModeName(g_diag.ahbTransportMode),
+            BbMako::syncFd() ? "sync-fd" : "host", BbMako::half() ? "fp16-motion/fp32-blend" : "fp32");
         return 0;
     }
     const auto& d = g_diag;

@@ -39,6 +39,19 @@ struct Buffer {
         require(AHardwareBuffer_unlock(handle,nullptr)==0,"AHB output unlock failed");require(correct,"generated output mismatch");
     }
 };
+// Blocking sync: no fds. Sync files: one per requested output and one for the batch; the batch is
+// complete once bb_lsfg_wait says so, and the fds are the caller's to close.
+void finish(int ctx,BbLsfgPresent& output,uint32_t count) {
+    if(!output.gpu_synced) {
+        require(output.batch_complete_fd==-1,"incorrect completion metadata");
+        for(int fd:output.out_ready_fd)require(fd==-1,"unexpected output fd");
+        return;
+    }
+    for(uint32_t i=count;i<3;++i)require(output.out_ready_fd[i]==-1,"sync file for an output that was not requested");
+    require(bb_lsfg_wait(ctx,5000000000ull)==0,"batch did not complete");
+    for(int fd:output.out_ready_fd)if(fd>=0)close(fd);
+    if(output.batch_complete_fd>=0)close(output.batch_complete_fd);
+}
 int main(int argc,char** argv) {
     VkInstance instance{};
     try {
@@ -65,8 +78,7 @@ int main(int argc,char** argv) {
             int ctx=bb_lsfg_create_context(a.handle,b.handle,outs.data(),3,97,65,37,err,sizeof(err));require(ctx>=0,err);
             for(uint32_t n:{0u,1u,3u,2u,3u}) {
                 BbLsfgPresent output{};require(bb_lsfg_present(ctx,-1,n,&output,err,sizeof(err))==0,err);
-                require(!output.gpu_synced && output.batch_complete_fd==-1,"incorrect completion metadata");
-                for(int fd:output.out_ready_fd)require(fd==-1,"unexpected output fd");
+                finish(ctx,output,n);
                 if(n>=1)o0.verify();if(n>=2)o1.verify();if(n>=3)o2.verify();
                 require(bb_lsfg_wait(ctx,0)==0,"completed batch not ready");
             }
@@ -75,7 +87,7 @@ int main(int argc,char** argv) {
             require(fcntl(descriptors[0],F_GETFD)==-1,"input fd leaked on failure");close(descriptors[1]);
             bb_lsfg_destroy_context(ctx);
             ctx=bb_lsfg_create_context(a.handle,b.handle,outs.data(),3,97,65,37,err,sizeof(err));require(ctx>=0,err);
-            BbLsfgPresent output{};require(bb_lsfg_present(ctx,-1,3,&output,err,sizeof(err))==0,err);o0.verify();o1.verify();o2.verify();
+            BbLsfgPresent output{};require(bb_lsfg_present(ctx,-1,3,&output,err,sizeof(err))==0,err);finish(ctx,output,3);o0.verify();o1.verify();o2.verify();
             bb_lsfg_destroy_context(ctx);
         }
         bb_lsfg_diagnostics(err,sizeof(err));std::cout<<err<<'\n';bb_lsfg_shutdown();

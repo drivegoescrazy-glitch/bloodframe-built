@@ -8,11 +8,23 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 # A host executable is needed even when cross-compiling for Android.
 find_program(BLOODFRAME_GLSLANG NAMES glslangValidator glslang NO_CMAKE_FIND_ROOT_PATH REQUIRED)
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/motion.spv" "${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp"
-  COMMAND "${BLOODFRAME_GLSLANG}" -V --target-env vulkan1.1 "${CMAKE_CURRENT_SOURCE_DIR}/motion.comp" -o "${CMAKE_CURRENT_BINARY_DIR}/motion.spv"
-  COMMAND "${CMAKE_COMMAND}" -DINPUT=${CMAKE_CURRENT_BINARY_DIR}/motion.spv -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake"
-  DEPENDS motion.comp embed_shader.cmake VERBATIM)
-add_library(bloodframe-mako STATIC runtime.cpp "${CMAKE_CURRENT_BINARY_DIR}/motion_spirv.hpp")
+set(BLOODFRAME_MAKO_SHADER_HEADERS)
+# Every pass in full precision; the analysis passes also in half precision (FP16, shaderFloat16).
+# guide.comp writes the released shader's 32-bit guidance and has one variant.
+function(bloodframe_mako_shader shader name)
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv" "${CMAKE_CURRENT_BINARY_DIR}/${name}_spirv.hpp"
+    COMMAND "${BLOODFRAME_GLSLANG}" -V --target-env vulkan1.1 ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/${shader}.comp" -o "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv"
+    COMMAND "${CMAKE_COMMAND}" -DNAME=${name} -DINPUT=${CMAKE_CURRENT_BINARY_DIR}/${name}.spv -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/${name}_spirv.hpp -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake"
+    DEPENDS ${shader}.comp precision.glsl embed_shader.cmake VERBATIM)
+  list(APPEND BLOODFRAME_MAKO_SHADER_HEADERS "${CMAKE_CURRENT_BINARY_DIR}/${name}_spirv.hpp")
+  set(BLOODFRAME_MAKO_SHADER_HEADERS "${BLOODFRAME_MAKO_SHADER_HEADERS}" PARENT_SCOPE)
+endfunction()
+foreach(shader luma flow smooth mask)
+  bloodframe_mako_shader(${shader} ${shader})
+  bloodframe_mako_shader(${shader} ${shader}16 -DFP16)
+endforeach()
+bloodframe_mako_shader(guide guide)
+add_library(bloodframe-mako STATIC runtime.cpp ${BLOODFRAME_MAKO_SHADER_HEADERS})
 target_compile_features(bloodframe-mako PUBLIC cxx_std_20)
 target_include_directories(bloodframe-mako PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(bloodframe-mako PUBLIC volk)

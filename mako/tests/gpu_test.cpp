@@ -88,7 +88,15 @@ int main(int argc,char** argv) {
         TestImage a(gpu,w,h),b(gpu,w,h);std::array<std::unique_ptr<TestImage>,3> out;
         for(auto& image:out)image=std::make_unique<TestImage>(gpu,w,h);
         Staging staging(gpu,bytes*5);
-        Runtime runtime(gpu.physical,gpu.device,gpu.queue,gpu.family,model,w,h,1,false);
+        std::array<Frame,3> frames{out[0]->frame(),out[1]->frame(),out[2]->frame()};
+        Options options;options.flow=1;
+        Runtime runtime(gpu.physical,gpu.device,gpu.queue,gpu.family,model,w,h,{a.frame(),b.frame()},frames,options);
+        // A pair: a history-only batch takes input 0 (a), then input 1 (b) is the current frame.
+        auto pair=[&](Runtime& rt,std::span<const float> t,const std::function<void(VkCommandBuffer)>& pre,const std::function<void(VkCommandBuffer)>& post) {
+            rt.run(0,false,{},-1,pre,{});
+            const auto done=rt.run(1,true,t,-1,pre,post);
+            require(!done.gpuSynced && done.fd==-1,"blocking batch returned a sync file");
+        };
         auto before=[&](VkCommandBuffer cmd) {
             for(int i=0;i<2;++i) {
                 auto& image=i==0?a:b;
@@ -112,11 +120,10 @@ int main(int argc,char** argv) {
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         };
-        std::array<Frame,3> frames{out[0]->frame(),out[1]->frame(),out[2]->frame()};
         std::array<float,3> times{0.25f,0.5f,0.75f};
         // Uniform, different endpoints force the released learned head to do observable work.
         for(size_t i=0;i<w*h;++i){uint8_t aa[]={230,20,50,255},bb[]={10,190,210,255};std::memcpy(staging.data+i*4,aa,4);std::memcpy(staging.data+bytes+i*4,bb,4);}
-        runtime.run(a.frame(),b.frame(),frames,times,before,after);
+        pair(runtime,times,before,after);
         float maxError=0,learnedDifference=0;
         for(int pass=0;pass<3;++pass) {
             const auto expected=cpuBlend(model,{230/255.f,20/255.f,50/255.f},{10/255.f,190/255.f,210/255.f},times[pass]);
@@ -131,11 +138,11 @@ int main(int argc,char** argv) {
         for(size_t i=0;i<bytes;++i)staging.data[i]=staging.data[bytes+i]=uint8_t((i*37+i/13)%256);
         times={0,0.5f,1};
         for(int repeat=0;repeat<3;++repeat) {
-            runtime.run(a.frame(),b.frame(),frames,times,before,after);
+            pair(runtime,times,before,after);
             for(int pass=0;pass<3;++pass)for(size_t i=0;i<bytes;++i)if(i%4!=3)
                 require(std::abs(int(staging.data[(pass+2)*bytes+i])-int(staging.data[i]))<=1,"static/endpoint frame mismatch");
         }
-        runtime.run(a.frame(),b.frame(),{},{});
+        runtime.run(0,true,{},-1,before,{});
         require(runtime.wait(0),"completed batch not ready");
         // A texture translating eight pixels: compare intermediate image with known ground truth.
         auto texture=[](int x,int y,int c){return uint8_t(std::clamp(128+int(55*std::sin(x*.13+c)+45*std::cos(y*.19+c)+20*std::sin(x*.21+y*.17)),0,255));};
@@ -143,7 +150,7 @@ int main(int argc,char** argv) {
             staging.data[(y*w+x)*4+c]=c==3?255:texture(x,y,c);
             staging.data[bytes+(y*w+x)*4+c]=c==3?255:texture(int(x)-8,y,c);
         }
-        times={0.25f,0.5f,0.75f};runtime.run(a.frame(),b.frame(),frames,times,before,after);
+        times={0.25f,0.5f,0.75f};pair(runtime,times,before,after);
         double modelError=0,crossfadeError=0;
         for(uint32_t y=16;y<h-16;++y)for(uint32_t x=24;x<w-24;++x)for(int c=0;c<3;++c) {
             double truth=texture(int(x)-4,y,c);size_t i=(y*w+x)*4+c;
@@ -152,10 +159,22 @@ int main(int argc,char** argv) {
         }
         std::cout<<"Translation squared error: generated="<<modelError<<" crossfade="<<crossfadeError<<'\n';
         require(modelError<crossfadeError,"motion-guided synthesis failed to improve on crossfade");
-        bool rejected=false;try {std::array<float,3> invalid{0.5f,0.25f,1};runtime.run(a.frame(),b.frame(),frames,invalid);}catch(...){rejected=true;}
+        bool rejected=false;try {std::array<float,3> invalid{0.5f,0.25f,1};runtime.run(1,true,invalid);}catch(...){rejected=true;}
         require(rejected,"invalid output timestamps accepted");
-        Runtime reduced(gpu.physical,gpu.device,gpu.queue,gpu.family,model,w,h,0.25f,true);
-        reduced.run(a.frame(),b.frame(),std::span(frames).first(1),std::span(times).subspan(1,1),before,after);
+        options.flow=0.25f;options.performance=true;
+        Runtime reduced(gpu.physical,gpu.device,gpu.queue,gpu.family,model,w,h,{a.frame(),b.frame()},std::span(frames).first(1),options);
+        pair(reduced,std::span(times).subspan(1,1),before,[&](VkCommandBuffer cmd) {
+            out[0]->transition(cmd,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};region.bufferOffset=2*bytes;region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={w,h,1};
+            vkCmdCopyImageToBuffer(cmd,out[0]->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,staging.buffer,1,&region);
+            out[0]->transition(cmd,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+        });
+        double reducedError=0;
+        for(uint32_t y=16;y<h-16;++y)for(uint32_t x=24;x<w-24;++x)for(int c=0;c<3;++c) {
+            size_t i=(y*w+x)*4+c;reducedError+=std::pow(staging.data[2*bytes+i]-double(texture(int(x)-4,y,c)),2);
+        }
+        std::cout<<"Translation squared error at flow 0.25: generated="<<reducedError<<'\n';
+        require(reducedError<crossfadeError,"reduced-flow synthesis failed to improve on crossfade");
         std::cout<<"PASS: three outputs, learned blend, static/endpoint frames, odd extents, history-only, repeated batches, motion, reduced flow, timestamp rejection\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

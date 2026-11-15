@@ -8,10 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
-#include <poll.h>
 #include <set>
 #include <unistd.h>
 
@@ -31,6 +31,9 @@ struct State {
     std::unique_ptr<LSFG::Core::Instance> instance;
     std::unique_ptr<LSFG::Core::Device> device;
     BbLsfgConfig config{};
+    bool syncFd=false,overlayMask=true;
+    bool half=false; // FP16 analysis passes: asked for and enabled on the device; a context that had to
+                     // fall back to the FP32 passes clears it
     std::map<int,std::unique_ptr<Context>> contexts;
     int nextId=0;
 };
@@ -40,7 +43,9 @@ LSFG::BackendDiagnostics initialize(const BbLsfgConfig& config,const char* path,
         throw std::runtime_error("Experimental MAKO-FG requires a model directory and SDR RGBA8 (format 37)");
     auto s=std::make_unique<State>();s->model=Bloodframe::Mako::readModel(path);s->config=config;
     LSFG::setInstanceProcAddr(reinterpret_cast<PFN_vkGetInstanceProcAddr>(config.vk_get_instance_proc_addr));
-    LSFG::setShaderFloat16Requested(false);
+    // FP16 covers Bloodframe's own analysis passes. The released transport shader declares 32-bit
+    // float buffers and has no half-precision variant or switch, so the blend always runs FP32.
+    LSFG::setShaderFloat16Requested(config.fp16!=0);
     s->instance=std::make_unique<LSFG::Core::Instance>();
     LSFG::DeviceIdentity identity{};
     std::copy_n(config.device_uuid,16,identity.deviceUUID.begin());std::copy_n(config.driver_uuid,16,identity.driverUUID.begin());
@@ -55,9 +60,15 @@ LSFG::BackendDiagnostics initialize(const BbLsfgConfig& config,const char* path,
         info->input_copy=LSFG::ahbInputCopyRequired(diag.ahbTransportMode);
         info->output_copy=LSFG::ahbOutputCopyRequired(diag.ahbTransportMode);
         if(!info->output_copy)info->output_ahb_usage|=AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
-        // Initial implementation uses bounded CPU input waits and waits for GPU output completion.
-        info->sync_fd_ok=0;
     }
+    // Sync files: the batch waits for the host's copy on the GPU and the host waits for the batch on
+    // the GPU. BB_MAKO_SYNC=host forces the blocking CPU path, BB_MAKO_HUD=0 turns the static-overlay
+    // detector off (both for comparisons on a device).
+    const auto env=[](const char* name){const char* value=std::getenv(name);return value?value:"";};
+    s->syncFd=diag.externalSemaphoreSyncFd && std::strcmp(env("BB_MAKO_SYNC"),"host")!=0;
+    s->overlayMask=std::strcmp(env("BB_MAKO_HUD"),"0")!=0;
+    s->half=config.fp16!=0 && diag.supportDecision.fp16;
+    if(info)info->sync_fd_ok=s->syncFd?1:0;
     state=std::move(s);return diag;
 }
 int create(AHardwareBuffer* in0,AHardwareBuffer* in1,AHardwareBuffer* const* outs,uint32_t count,
@@ -86,8 +97,15 @@ int create(AHardwareBuffer* in0,AHardwareBuffer* in1,AHardwareBuffer* const* out
         ctx->outputs.push_back(oc?Image(d,extent,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT):ctx->sharedOutputs.back());
     }
     ctx->outputInitialized.resize(count,false);
+    std::vector<Bloodframe::Mako::Frame> outputFrames;
+    for(auto& image:ctx->outputs)outputFrames.push_back({image.handle(),image.getView()});
+    Bloodframe::Mako::Options options;
+    options.flow=s.config.flow_scale;options.performance=s.config.performance!=0;
+    options.overlayMask=s.overlayMask;options.syncFd=s.syncFd;options.half=s.half;
     ctx->runtime=std::make_unique<Bloodframe::Mako::Runtime>(d.getPhysicalDevice(),d.handle(),d.getComputeQueue(),d.getComputeFamilyIdx(),
-        s.model,width,height,s.config.flow_scale,s.config.performance!=0);
+        s.model,width,height,std::array<Bloodframe::Mako::Frame,2>{{{ctx->inputs[0].handle(),ctx->inputs[0].getView()},
+        {ctx->inputs[1].handle(),ctx->inputs[1].getView()}}},outputFrames,options);
+    if(s.half && !ctx->runtime->halfPrecision())s.half=false; // the driver refused the FP16 passes
     if(s.nextId==INT32_MAX)throw std::runtime_error("Experimental MAKO-FG: context ID limit");
     const int id=s.nextId++;s.contexts.emplace(id,std::move(ctx));return id;
 }
@@ -108,24 +126,12 @@ void copy(VkCommandBuffer cmd,const Image& from,const Image& to) {
     region.extent={from.getExtent().width,from.getExtent().height,1};
     vkCmdCopyImage(cmd,from.handle(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,to.handle(),VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
 }
-void present(int id,int input_fd,uint32_t count) {
+void present(int id,int input_fd,uint32_t count,BbLsfgPresent* out) {
     // Consume the fd on every path, including invalid contexts and failures.
     struct OwnedFd { int fd;~OwnedFd(){if(fd>=0)close(fd);} } owned{input_fd};
     auto& c=context(id);auto& s=*state;
     if(c.failed || count>c.outputs.size())throw std::runtime_error("Experimental MAKO-FG: failed context or invalid count");
-    if(input_fd>=0) {
-        pollfd p{input_fd,POLLIN,0};
-        // Monotonic deadline prevents repeated EINTR from extending the input wait.
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-        int result;
-        do {
-            auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-            if(remaining<=0)throw std::runtime_error("Experimental MAKO-FG: input sync timeout");
-            result=poll(&p,1,int(remaining));
-        } while(result<0 && errno==EINTR);
-        if(result<=0 || !(p.revents&POLLIN) || (p.revents&(POLLERR|POLLNVAL)))throw std::runtime_error("Experimental MAKO-FG: input sync failed");
-    }
-    const uint32_t current=uint32_t(c.frame%2),previous=c.frame?1-current:current;
+    const uint32_t current=uint32_t(c.frame%2);
     const auto family=s.device->getComputeFamilyIdx();
     const bool ic=LSFG::ahbInputCopyRequired(s.device->getAhbTransportMode()),oc=LSFG::ahbOutputCopyRequired(s.device->getAhbTransportMode());
     auto before=[&](VkCommandBuffer cmd) {
@@ -159,16 +165,43 @@ void present(int id,int input_fd,uint32_t count) {
         for(size_t i=0;i<2;++i)barrier(cmd,c.sharedInputs[i],ic?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL,ic?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_SHADER_READ_BIT,0,family,VK_QUEUE_FAMILY_EXTERNAL);
     };
-    std::array<Bloodframe::Mako::Frame,3> outs{};std::array<float,3> times{};
-    for(uint32_t i=0;i<count;++i) {outs[i]={c.outputs[i].handle(),c.outputs[i].getView()};times[i]=float(i+1)/float(count+1);}
+    std::array<float,3> times{};
+    for(uint32_t i=0;i<count;++i)times[i]=float(i+1)/float(count+1);
     try {
-        c.runtime->run({c.inputs[previous].handle(),c.inputs[previous].getView()},{c.inputs[current].handle(),c.inputs[current].getView()},
-            {outs.data(),count},{times.data(),count},before,after);
+        const int fd=owned.fd;owned.fd=-1; // the runtime consumes it
+        const auto done=c.runtime->run(current,c.frame!=0,{times.data(),count},fd,before,after);
         c.localInitialized=true;++c.frame;
         for(uint32_t i=0;i<count;++i)c.outputInitialized[i]=true;
+        if(!done.gpuSynced)return; // the call waited: every fd stays -1 and gpu_synced 0
+        // One submission makes the whole batch: every dependency is the same sync file.
+        std::array<int,4> fds{-1,-1,-1,-1};
+        bool ok=true;
+        if(done.fd>=0) {
+            fds[count]=done.fd; // batch_complete
+            for(uint32_t i=0;i<count && ok;++i){fds[i]=dup(done.fd);ok=fds[i]>=0;}
+        }
+        if(!ok) {
+            // A missing fd would read as "already complete": finish on the CPU instead.
+            for(int f:fds)if(f>=0)close(f);
+            if(!c.runtime->wait(5000000000ull))throw std::runtime_error("Experimental MAKO-FG: batch timed out");
+            return;
+        }
+        for(uint32_t i=0;i<count;++i)out->out_ready_fd[i]=fds[i];
+        out->batch_complete_fd=fds[count];out->gpu_synced=1;
     } catch(...) {c.failed=true;throw;}
 }
 bool wait(int id,uint64_t timeout){return context(id).runtime->wait(timeout);}
 void destroy(int id){if(state)state->contexts.erase(id);}
+bool syncFd(){return state && state->syncFd;}
+bool half(){return state && state->half;}
+std::string reason() {
+    if(!state)return "not initialized";
+    std::string text="MAKO-FG experimental backend: Bloodframe motion analysis ";
+    if(state->half)text+="FP16 (half storage and arithmetic)";
+    else text+=state->config.fp16?"FP32 (FP16 asked for, the driver has no shaderFloat16 or refused the passes)":"FP32 (FP16 off)";
+    text+=" + released MAKO-FG V1.24 blend FP32 (the released shader has no half-precision mode); ";
+    text+=state->syncFd?"sync files":"blocking sync";
+    return text;
+}
 void shutdown(){state.reset();}
 }

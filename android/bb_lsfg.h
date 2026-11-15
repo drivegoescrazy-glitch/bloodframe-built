@@ -66,8 +66,10 @@ typedef struct BbLsfgPresent {
 
 /// Starts the runtime: the framegen instance and device, the shaders from the Lossless.dll.
 BB_LSFG_API int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t err_len);
-/// Experimental MAKO: independent motion estimator + released MAKO-FG blend; SDR RGBA8, FP32,
-/// blocking sync. performance selects a smaller motion search; fp16 is ignored. No Lossless.dll.
+/// Experimental MAKO: independent motion estimator + released MAKO-FG blend; SDR RGBA8. Sync files
+/// when the device has them (sync_fd_ok), else blocking. performance selects a smaller motion search;
+/// fp16 runs Bloodframe's analysis passes in half precision (the released blend is always FP32).
+/// No Lossless.dll.
 BB_LSFG_API int bb_lsfg_init_v2(const BbLsfgConfigV2* config, BbLsfgInfo* info, char* err, size_t err_len);
 /// Active backend (BB_LSFG_BACKEND_*), or -1 before initialization.
 BB_LSFG_API int bb_lsfg_backend(void);
@@ -106,6 +108,7 @@ BB_LSFG_API int bb_lsfg_shader_set(char* reason, size_t len);
 
 /// The precision the session runs: 1 half (FP16 SPIR-V), 0 full (either full-precision set); `reason`
 /// as for bb_lsfg_shader_set. Kept for hosts that only ask for the precision.
+/// Experimental MAKO: 1 when Bloodframe's analysis passes run FP16; its blend is FP32 either way.
 BB_LSFG_API int bb_lsfg_precision(char* reason, size_t len);
 
 /// One line about the backend (driver, AHB transport mode, sync path, capabilities) for the log.
