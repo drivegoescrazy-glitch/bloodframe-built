@@ -66,14 +66,15 @@ public final class MainActivity extends Activity {
 
         TextView about = new TextView(this);
         about.setText("Generates frames for another app through MediaProjection and a fullscreen "
-                + "non-touchable overlay, using the MAKO-FG backend of libbloodframe.so. It does not "
-                + "inject into or modify the captured app.\n\n"
-                + "Select the app you want below; Start opens it and begins generation. Android's "
-                + "capture dialog must confirm the target, so choose the same app there. The overlay "
-                + "never takes touches: scrolling, taps and gestures still reach the app underneath.\n\n"
-                + "Frame generation requires Android 14+ (single-app capture). This APK installs on "
-                + "Android 10+ so older devices no longer fail with “There was a problem parsing the "
-                + "package”; on those it opens and explains that it cannot run.");
+                + "overlay, using the MAKO-FG backend of libbloodframe.so. It does not inject into or "
+                + "modify the captured app.\n\n"
+                + "Select the app you want below; Start opens it and begins generation. The overlay "
+                + "does not take touches: scrolling, taps and gestures still reach the app underneath.\n\n"
+                + "Frame generation works on Android 12 and newer. On Android 14+ the system dialog "
+                + "lets you capture a single app; on Android 12-13 it captures the whole screen and "
+                + "the overlay is excluded from that capture, so the app underneath is generated. "
+                + "The APK installs on Android 10+, but generation needs the Android 12 hidden "
+                + "skip-screenshot flag (or root/system privileges).");
         about.setTextSize(14);
         about.setPadding(0, pad / 2, 0, pad);
         root.addView(about);
@@ -112,9 +113,12 @@ public final class MainActivity extends Activity {
         root.addView(appSpinner);
 
         TextView captureNote = new TextView(this);
-        captureNote.setText("Android asks which app to capture in its own dialog; pick the app "
-                + "selected above. The overlay ignores touch, so you can scroll and tap in the app "
-                + "while frames are generated.");
+        captureNote.setText(Build.VERSION.SDK_INT >= 34
+                ? "Android asks which app to capture in its own dialog; pick the app selected above. "
+                        + "The overlay ignores touch, so you can scroll and tap while frames are generated."
+                : "Android 12-13 capture the whole screen. The overlay is excluded from that capture, "
+                        + "so the selected app is what gets generated; it is opened for you when capture "
+                        + "starts. The overlay ignores touch, so you can scroll and tap.");
         captureNote.setTextSize(12);
         captureNote.setPadding(0, pad / 2, 0, 0);
         root.addView(captureNote);
@@ -211,9 +215,9 @@ public final class MainActivity extends Activity {
         boolean model = ModelFetcher.isInstalled(this);
         status.setText("Overlay permission: " + (overlay ? "granted" : "missing")
                 + "\nModel: " + (model ? "installed" : "not downloaded")
-                + "\n" + (Build.VERSION.SDK_INT >= 34 ? OverlayService.lastStatus
-                        : "Frame generation needs Android 14+ (this device is Android "
-                                + Build.VERSION.RELEASE + ")"));
+                + "\n" + OverlayService.lastStatus
+                + (Build.VERSION.SDK_INT < 34 && OverlayService.captureExclusionOk
+                        ? " (overlay excluded from whole-screen capture)" : ""));
         status.setTextColor(overlay && model ? Color.parseColor("#2E7D32") : Color.parseColor("#B26A00"));
     }
 
@@ -246,15 +250,15 @@ public final class MainActivity extends Activity {
     }
 
     private void startCapture() {
-        if (Build.VERSION.SDK_INT < 34) {
-            status.setText("Frame generation needs Android 14+ (single-app capture)");
+        if (Build.VERSION.SDK_INT < 31) {
             new AlertDialog.Builder(this)
-                    .setTitle("Android 14+ required")
-                    .setMessage("Single-app capture was added in Android 14. Android "
-                            + Build.VERSION.RELEASE + " can only capture the whole display, which would "
-                            + "record this overlay and feed it back into itself, so frame generation "
-                            + "cannot run here. The APK installs and the rest of the app works, but the "
-                            + "overlay needs Android 14 or newer (or root/system privileges).")
+                    .setTitle("Android 12+ required")
+                    .setMessage("Excluding the overlay from whole-screen capture uses a hidden "
+                            + "SurfaceFlinger flag added in Android 12. On Android "
+                            + Build.VERSION.RELEASE + " the capture would record this overlay and "
+                            + "feed it back into itself, so frame generation cannot run. The APK "
+                            + "installs and the setup works, but generation needs Android 12 or newer "
+                            + "(or root/system privileges).")
                     .setPositiveButton("OK", null)
                     .show();
             return;
@@ -274,10 +278,13 @@ public final class MainActivity extends Activity {
         }
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        // API 34: let the user pick single-app capture, so the overlay is not recorded into itself.
-        startActivityForResult(
-                manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice()),
-                REQ_CAPTURE);
+        // API 34: let the user pick single-app capture, so the overlay is not part of the capture.
+        // Older releases can only capture the whole screen; the overlay excludes itself from that
+        // capture with SurfaceControl#setSkipScreenshot, so this still sees the app underneath.
+        Intent capture = Build.VERSION.SDK_INT >= 34
+                ? manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+                : manager.createScreenCaptureIntent();
+        startActivityForResult(capture, REQ_CAPTURE);
     }
 
     /** Brings the chosen app to the front once capture has started, so frames begin immediately. */

@@ -10,11 +10,13 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
 
 ## Requirements
 
-- **Android 14 (API 34) or newer to generate frames.** The overlay relies on the API 34 *single-app*
-  screen capture; with whole-screen capture the overlay would record itself, so the app insists on
-  the per-app mode. The APK itself installs on Android 10+ (minSdk 29): on older releases it opens
-  and explains that it cannot run instead of failing with *"There was a problem parsing the
-  package"*.
+- **Android 12 (API 31) or newer to generate frames.** Android 14+ uses the API 34 *single-app*
+  capture. Android 12-13 can only capture the whole screen, so the overlay marks its own layer with
+  SurfaceFlinger's `eSkipScreenshot` flag (hidden `SurfaceControl.Transaction#setSkipScreenshot`,
+  added in Android 12, plus the private window flag on API 31+); the capture then sees the app
+  underneath instead of the overlay. If a device blocks that hidden API, the service stops with an
+  explanation instead of feeding the overlay back into itself. The APK installs on Android 10+
+  (minSdk 29); on Android 10-11 it opens and explains that generation needs 12+.
 - A Vulkan driver on which the MAKO-FG backend runs (the same requirement as the library; see
   `docs/MAKO_FG_ANDROID.md`).
 - "Display over other apps" permission, screen-capture consent, and a one-time download of the
@@ -30,26 +32,37 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
 3. *Download MAKO-FG model* — fetches the pinned Hugging Face revision from `assets/release.json`,
    checks every SHA-256, keeps the licence. Stored under the app's private files.
 4. Pick the target app in the list and 2x, 3x or 4x.
-5. *Start frame generation*; in the system capture dialog choose **A single app** and pick the same
-   app. The selected app is brought to the front automatically once capture starts.
+5. *Start frame generation*. On Android 14+ choose **A single app** and pick the same app; on
+   Android 12-13 the system dialog captures the whole screen (the overlay excludes itself). The
+   selected app is brought to the front automatically once capture starts.
 
-The overlay is added with `FLAG_NOT_TOUCHABLE`, so scrolling, taps and gestures pass through it to
-the game underneath. To stop, use the app's *Stop* button or the **Stop** action on the ongoing
-notification.
+The overlay publishes an empty touchable region on its root surface, so scrolling, taps and gestures
+pass through it to the game underneath; `FLAG_NOT_TOUCHABLE` is only a fallback when the hidden
+`setTouchableRegion` call is unavailable. To stop, use the app's *Stop* button or the **Stop** action
+on the ongoing notification.
 
 ## How it works
 
 - `OverlayService` starts a media-projection foreground service, creates an `ImageReader` in RGBA8,
-  and a `VirtualDisplay` with `MediaProjectionConfig.createConfigForUserChoice()` (single-app).
+  and a `VirtualDisplay` (flags=0) over the capture token. On Android 14+ the token comes from
+  `MediaProjectionConfig.createConfigForUserChoice()` (single-app); on Android 12-13 it is the
+  whole-screen token.
 - Every captured `HardwareBuffer` goes to `libbhoverlay.so` (`Native.onCapture`); only the newest one
   is kept.
+- The overlay is a `TextureView` in a `TYPE_APPLICATION_OVERLAY` window. Before it is added, the
+  service sets `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` (API 31+) on the window params; once the
+  window is attached it marks the root `SurfaceControl` with the hidden
+  `SurfaceControl.Transaction#setSkipScreenshot(true)`. SurfaceFlinger still draws it on the
+  physical display but skips it when composing the MediaProjection VirtualDisplay. A TextureView is
+  used rather than a SurfaceView because a child SurfaceView surface would not inherit the
+  window's exclusion flag.
 - The JNI engine (`src/main/cpp/overlay_jni.cpp`) `dlopen`s `libbloodframe.so`, initializes
   `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` on the host's own Vulkan driver, and
   allocates the two input and N output `AHardwareBuffer`s with the usage the library reports.
 - The render thread copies each captured frame into the alternating input buffer with GLES
   (`eglGetNativeClientBufferANDROID` + `eglCreateImageKHR`), calls `bb_lsfg_present` and
   `bb_lsfg_wait`, then queues the real frame followed by the generated outputs, spaced evenly over
-  the capture interval and drawn one per vsync into the overlay's `SurfaceView`.
+  the capture interval and drawn one per vsync into the overlay's `TextureView` surface.
 
 ## Building
 
@@ -69,14 +82,14 @@ is passed. Needs NDK r27+, SDK platform 34 + build-tools 34, JDK 17, cmake, ninj
 
 ## Limitations
 
-- **Frame generation is Android 14+ only, and that is a platform limit.** v1 declared `minSdkVersion
-  34`, so Android 13 and older refused it with *"There was a problem parsing the package"*; from v2
-  the APK declares 29 and guards every API 34 call, so it installs everywhere it can. But
-  single-app capture (`MediaProjectionConfig`) was added in Android 14: before that MediaProjection
-  can only capture the whole display, which includes this overlay, and `FLAG_SECURE` blacks the
-  overlay out of the capture instead of revealing the app beneath. There is no public API to exclude
-  a window from capture, so the overlay cannot work before Android 14 without root/system
-  privileges.
+- **Android 12-13 rely on a hidden API for overlay exclusion.** Whole-screen MediaProjection records
+  every visible window, including this overlay, and there is no public way to opt a window out.
+  The app uses SurfaceFlinger's `eSkipScreenshot` layer flag
+  (`SurfaceControl.Transaction#setSkipScreenshot`, added in Android 12) and
+  `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` to keep the overlay out of the capture. Those are
+  hidden APIs reached by reflection; if an OEM blocks them the service stops with a message rather
+  than feeding the overlay back into itself. Android 10-11 have no `setSkipScreenshot`, so
+  generation needs Android 12+ there (root/system-privileged capture is the fallback).
 - **Not tested on a device by the release build.** The capture → AHB → MAKO → GL path compiles, but
   the app has not been run on hardware by the person who built it; expect the first device run to
   need fixes (the vertical orientation of the overlay is one known thing: `kFlipDisplay` in

@@ -8,8 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.PixelFormat;
+import android.graphics.Region;
+import android.graphics.SurfaceTexture;
 import android.hardware.HardwareBuffer;
-import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
@@ -23,19 +24,30 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.SurfaceControl;
+import android.view.TextureView;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.Toast;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 
 /**
  * Owns the capture and the overlay. The captured app renders normally; each captured buffer is handed
  * to libbhoverlay.so (MAKO-FG), and the generated frames are drawn into a fullscreen overlay window
- * that ignores touches, so input still reaches the app below.
+ * that does not take touches, so input still reaches the app below.
  *
- * Android 14 single-app capture is used so this overlay is not part of what is captured.
+ * The overlay is a TextureView (a child SurfaceView would not inherit the window's exclusion flag) and
+ * is excluded from the capture itself with the hidden SurfaceFlinger flag eSkipScreenshot:
+ *   - PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE (0x00080000) on the window params, API 31+;
+ *   - SurfaceControl.Transaction#setSkipScreenshot(true) on the window's root SurfaceControl, API 29+.
+ * That is what lets whole-screen MediaProjection work on Android 10-13: the capture sees the app
+ * underneath instead of this overlay. Android 14+ additionally offers single-app capture, which
+ * excludes the overlay by construction.
  */
-public final class OverlayService extends Service implements SurfaceHolder.Callback {
+public final class OverlayService extends Service {
     static final String EXTRA_RESULT_CODE = "result_code";
     static final String EXTRA_DATA = "data";
     static final String EXTRA_GENERATION = "generation";
@@ -45,15 +57,20 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
     static final String ACTION_STOP = "dev.bloodframe.overlay.action.STOP";
 
     static volatile String lastStatus = "not running";
+    /** True once the overlay is known to be excluded from the capture (private flag or skip-screenshot). */
+    static volatile boolean captureExclusionOk = false;
 
     private static final String CHANNEL = "framegen";
     private static final int NOTIFICATION_ID = 1;
+    private static final int PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE = 0x00080000;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
     private ImageReader reader;
     private WindowManager windowManager;
-    private SurfaceView overlayView;
+    private FrameLayout overlayRoot;
+    private TextureView overlayTexture;
+    private Surface overlaySurface;
     private HandlerThread captureThread;
     private Handler captureHandler;
     private int width;
@@ -70,10 +87,23 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
                 return;
             }
             boolean fresh = SystemClock.elapsedRealtime() - lastFrameMs < 1500;
-            if (overlayView != null) {
-                overlayView.setVisibility(fresh ? android.view.View.VISIBLE : android.view.View.INVISIBLE);
+            if (overlayRoot != null) {
+                overlayRoot.setVisibility(fresh ? View.VISIBLE : View.INVISIBLE);
             }
             mainHandler.postDelayed(this, 400);
+        }
+    };
+    /** Pulls the latest SurfaceTexture frame into the TextureView on devices where updates stall. */
+    private final Runnable redraw = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) {
+                return;
+            }
+            if (overlayTexture != null) {
+                overlayTexture.invalidate();
+            }
+            mainHandler.postDelayed(this, 8);
         }
     };
 
@@ -126,11 +156,6 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
     }
 
     private void start(Intent intent) {
-        if (Build.VERSION.SDK_INT < 34) {
-            lastStatus = "frame generation needs Android 14+ (single-app capture)";
-            stopSelf();
-            return;
-        }
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -187,30 +212,252 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
             }
         }, captureHandler);
 
+        // flags=0: mirror the physical display. AUTO_MIRROR creates a secondary logical display and on
+        // some GPUs feeds the overlay back into the capture, which is exactly what we avoid here.
+        captureExclusionOk = false;
         virtualDisplay = projection.createVirtualDisplay("bloodframe-capture", width, height, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null,
-                captureHandler);
+                0, reader.getSurface(), null, captureHandler);
 
-        overlayView = new SurfaceView(this);
-        overlayView.getHolder().addCallback(this);
+        createOverlay();
+        lastFrameMs = SystemClock.elapsedRealtime();
+        mainHandler.postDelayed(watchdog, 500);
+        mainHandler.postDelayed(redraw, 8);
+        running = true;
+        lastStatus = "running: " + width + "x" + height + ", " + (generation + 1) + "x";
+    }
+
+    /**
+     * Fullscreen transparent overlay. The TextureView draws into the window's own hardware layer, so
+     * excluding the window from capture also excludes every generated frame drawn here.
+     */
+    private void createOverlay() {
+        overlayRoot = new FrameLayout(this);
+        overlayTexture = new TextureView(this);
+        overlayTexture.setOpaque(false);
+        overlayRoot.addView(overlayTexture, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.OPAQUE);
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                        | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
         params.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         params.preferredDisplayModeId = bestMode(windowManager.getDefaultDisplay());
-        windowManager.addView(overlayView, params);
-        lastFrameMs = SystemClock.elapsedRealtime();
-        mainHandler.postDelayed(watchdog, 500);
-        running = true;
-        lastStatus = "running: " + width + "x" + height + ", " + (generation + 1) + "x";
+
+        // API 31+: tell WindowManager to keep this window out of screenshots and VirtualDisplays.
+        boolean flagApplied = applyExcludeFromCaptureFlag(params);
+
+        overlayTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int w, int h) {
+                overlaySurface = new Surface(surfaceTexture);
+                Native.setSurface(overlaySurface, width, height);
+                applySkipScreenshot(overlayRoot);
+                ensurePassThrough();
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surfaceTexture, int w, int h) {
+                if (overlaySurface != null) {
+                    Native.setSurface(overlaySurface, w, h);
+                }
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
+                Native.clearSurface();
+                if (overlaySurface != null) {
+                    overlaySurface.release();
+                    overlaySurface = null;
+                }
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surfaceTexture) {
+            }
+        });
+
+        overlayRoot.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                applySkipScreenshot(overlayRoot);
+                ensurePassThrough();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+            }
+        });
+
+        windowManager.addView(overlayRoot, params);
+
+        for (int delay : new int[]{100, 600, 1500}) {
+            mainHandler.postDelayed(this::ensurePassThrough, delay);
+        }
+
+        // The window's SurfaceControl only exists after relayout, so retry the exclusion call.
+        for (int delay : new int[]{50, 200, 600, 1200}) {
+            mainHandler.postDelayed(() -> applySkipScreenshot(overlayRoot), delay);
+        }
+        if (flagApplied) {
+            captureExclusionOk = true;
+        }
+        if (Build.VERSION.SDK_INT < 34) {
+            // Without exclusion the capture sees this overlay and feeds it back into itself forever.
+            mainHandler.postDelayed(() -> {
+                if (running && !captureExclusionOk) {
+                    lastStatus = "this device blocks excluding the overlay from whole-screen capture, "
+                            + "so frame generation would feed back into itself";
+                    Toast.makeText(this, lastStatus, Toast.LENGTH_LONG).show();
+                    stopSelf();
+                }
+            }, 2500);
+        }
+    }
+
+    /** PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE on WindowManager.LayoutParams, API 31+. */
+    private boolean applyExcludeFromCaptureFlag(WindowManager.LayoutParams params) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return false;
+        }
+        try {
+            Field field = WindowManager.LayoutParams.class.getDeclaredField("privateFlags");
+            field.setAccessible(true);
+            int value = field.getInt(params);
+            field.setInt(params, value | PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Hidden SurfaceControl.Transaction#setSkipScreenshot on the window's root SurfaceControl. The
+     * layer keeps rendering on the physical display but is skipped when SurfaceFlinger composes a
+     * VirtualDisplay (MediaProjection).
+     */
+    private boolean applySkipScreenshot(View view) {
+        try {
+            Object viewRootImpl = invokeHidden(view, "getViewRootImpl");
+            if (viewRootImpl == null) {
+                return false;
+            }
+            SurfaceControl surfaceControl = null;
+            try {
+                Object value = invokeHidden(viewRootImpl, "getSurfaceControl");
+                if (value instanceof SurfaceControl) {
+                    surfaceControl = (SurfaceControl) value;
+                }
+            } catch (Throwable ignored) {
+                // fall through to the field search
+            }
+            if (surfaceControl == null) {
+                Class<?> type = viewRootImpl.getClass();
+                while (type != null && surfaceControl == null) {
+                    for (Field field : type.getDeclaredFields()) {
+                        if (SurfaceControl.class.isAssignableFrom(field.getType())) {
+                            field.setAccessible(true);
+                            Object value = field.get(viewRootImpl);
+                            if (value instanceof SurfaceControl) {
+                                surfaceControl = (SurfaceControl) value;
+                                break;
+                            }
+                        }
+                    }
+                    type = type.getSuperclass();
+                }
+            }
+            if (surfaceControl == null) {
+                return false;
+            }
+            SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
+            Method method = SurfaceControl.Transaction.class.getDeclaredMethod(
+                    "setSkipScreenshot", SurfaceControl.class, boolean.class);
+            method.setAccessible(true);
+            method.invoke(transaction, surfaceControl, true);
+            transaction.apply();
+            captureExclusionOk = true;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Publishes an empty touchable region on the overlay's root surface, so input falls through to the
+     * app underneath without FLAG_NOT_TOUCHABLE (which triggers Android 12+'s untrusted-overlay clamp).
+     */
+    private boolean installEmptyTouchableRegion(View view) {
+        try {
+            Object root = invokeHidden(view, "getRootSurfaceControl");
+            if (root == null) {
+                return false;
+            }
+            Method method = findMethod(root.getClass(), "setTouchableRegion", Region.class);
+            if (method == null) {
+                return false;
+            }
+            method.setAccessible(true);
+            method.invoke(root, new Region());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Falls back to FLAG_NOT_TOUCHABLE only if the empty touchable region cannot be installed. */
+    private void ensurePassThrough() {
+        if (overlayRoot == null || installEmptyTouchableRegion(overlayRoot)) {
+            return;
+        }
+        try {
+            WindowManager.LayoutParams params =
+                    (WindowManager.LayoutParams) overlayRoot.getLayoutParams();
+            if ((params.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                windowManager.updateViewLayout(overlayRoot, params);
+            }
+        } catch (Throwable ignored) {
+            // The window is already gone.
+        }
+    }
+
+    private static Method findMethod(Class<?> type, String name, Class<?>... args) {
+        Class<?> current = type;
+        while (current != null) {
+            try {
+                Method method = current.getDeclaredMethod(name, args);
+                method.setAccessible(true);
+                return method;
+            } catch (NoSuchMethodException ignored) {
+                current = current.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Object invokeHidden(Object target, String name) throws Exception {
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                Method method = type.getDeclaredMethod(name);
+                method.setAccessible(true);
+                return method.invoke(target);
+            } catch (NoSuchMethodException ignored) {
+                type = type.getSuperclass();
+            }
+        }
+        return null;
     }
 
     /**
@@ -231,33 +478,24 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
     }
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        Native.setSurface(holder.getSurface(), width, height);
-    }
-
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
-        Native.setSurface(holder.getSurface(), w, h);
-    }
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
-        Native.clearSurface();
-    }
-
-    @Override
     public void onDestroy() {
         running = false;
         mainHandler.removeCallbacks(watchdog);
+        mainHandler.removeCallbacks(redraw);
         Native.clearSurface();
         Native.shutdown();
-        if (overlayView != null) {
+        if (overlayRoot != null) {
             try {
-                windowManager.removeView(overlayView);
+                windowManager.removeView(overlayRoot);
             } catch (Exception ignored) {
                 // already detached
             }
-            overlayView = null;
+            overlayRoot = null;
+            overlayTexture = null;
+        }
+        if (overlaySurface != null) {
+            overlaySurface.release();
+            overlaySurface = null;
         }
         if (reader != null) {
             reader.close();

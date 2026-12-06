@@ -153,11 +153,13 @@ With CMake directly:
 ## The overlay app (APK)
 
 `overlay/` is a standalone Android app that puts frame generation around another app without
-injecting into it: MediaProjection single-app capture, the MAKO-FG backend behind the same C API,
-and a fullscreen non-touchable overlay that re-times the result at the display's refresh rate.
-Frame generation needs Android 14+ for the single-app capture; the APK itself installs on Android
-10+. The MAKO-FG model is downloaded and verified on first run, never bundled. See
-[overlay/README.md](overlay/README.md) for the setup steps, the build and the limitations.
+injecting into it: MediaProjection capture, the MAKO-FG backend behind the same C API, and a
+fullscreen touch-passthrough overlay that re-times the result at the display's refresh rate. It runs
+on Android 12+ for generation (the APK installs on 10+): Android 14+ uses single-app capture, while
+Android 12-13 capture the whole screen with the overlay excluded from it via SurfaceFlinger's
+hidden skip-screenshot layer flag. The MAKO-FG model is downloaded and verified on first run, never
+bundled. See [overlay/README.md](overlay/README.md) for the setup steps, the build and the
+limitations.
 
 ## Credits and licence
 
