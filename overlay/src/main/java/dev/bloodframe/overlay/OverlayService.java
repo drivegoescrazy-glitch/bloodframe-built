@@ -3,6 +3,7 @@ package dev.bloodframe.overlay;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -41,6 +42,7 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
     static final String EXTRA_FLOW = "flow";
     static final String EXTRA_PERFORMANCE = "performance";
     static final String EXTRA_FP16 = "fp16";
+    static final String ACTION_STOP = "dev.bloodframe.overlay.action.STOP";
 
     static volatile String lastStatus = "not running";
 
@@ -86,11 +88,22 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         Notification notification = new Notification.Builder(this, CHANNEL)
                 .setContentTitle("Bloodframe Overlay")
-                .setContentText("Generating frames with MAKO-FG")
+                .setContentText("Generating frames with MAKO-FG — tap Stop to end")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setOngoing(true)
+                .setContentIntent(PendingIntent.getActivity(this, 2,
+                        new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                .addAction(android.R.drawable.ic_media_pause, "Stop",
+                        PendingIntent.getService(this, 1,
+                                new Intent(this, OverlayService.class).setAction(ACTION_STOP),
+                                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
                 .build();
         startForeground(NOTIFICATION_ID, notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);

@@ -34,7 +34,8 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
    app. The selected app is brought to the front automatically once capture starts.
 
 The overlay is added with `FLAG_NOT_TOUCHABLE`, so scrolling, taps and gestures pass through it to
-the game underneath. To stop, use the app's *Stop* button or the notification.
+the game underneath. To stop, use the app's *Stop* button or the **Stop** action on the ongoing
+notification.
 
 ## How it works
 
@@ -68,10 +69,14 @@ is passed. Needs NDK r27+, SDK platform 34 + build-tools 34, JDK 17, cmake, ninj
 
 ## Limitations
 
-- **Frame generation is Android 14+ only.** v1 declared `minSdkVersion 34`, so Android 13 and older
-  refused it with *"There was a problem parsing the package"*; v2 declares 29 and guards every API
-  34 call, so the APK installs everywhere it can, but the overlay still cannot capture a single app
-  before Android 14.
+- **Frame generation is Android 14+ only, and that is a platform limit.** v1 declared `minSdkVersion
+  34`, so Android 13 and older refused it with *"There was a problem parsing the package"*; from v2
+  the APK declares 29 and guards every API 34 call, so it installs everywhere it can. But
+  single-app capture (`MediaProjectionConfig`) was added in Android 14: before that MediaProjection
+  can only capture the whole display, which includes this overlay, and `FLAG_SECURE` blacks the
+  overlay out of the capture instead of revealing the app beneath. There is no public API to exclude
+  a window from capture, so the overlay cannot work before Android 14 without root/system
+  privileges.
 - **Not tested on a device by the release build.** The capture → AHB → MAKO → GL path compiles, but
   the app has not been run on hardware by the person who built it; expect the first device run to
   need fixes (the vertical orientation of the overlay is one known thing: `kFlipDisplay` in

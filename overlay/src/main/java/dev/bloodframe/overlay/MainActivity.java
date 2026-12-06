@@ -2,6 +2,7 @@ package dev.bloodframe.overlay;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -246,10 +247,16 @@ public final class MainActivity extends Activity {
 
     private void startCapture() {
         if (Build.VERSION.SDK_INT < 34) {
-            String message = "Frame generation needs Android 14+ (single-app capture); this device is Android "
-                    + Build.VERSION.RELEASE;
-            status.setText(message);
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            status.setText("Frame generation needs Android 14+ (single-app capture)");
+            new AlertDialog.Builder(this)
+                    .setTitle("Android 14+ required")
+                    .setMessage("Single-app capture was added in Android 14. Android "
+                            + Build.VERSION.RELEASE + " can only capture the whole display, which would "
+                            + "record this overlay and feed it back into itself, so frame generation "
+                            + "cannot run here. The APK installs and the rest of the app works, but the "
+                            + "overlay needs Android 14 or newer (or root/system privileges).")
+                    .setPositiveButton("OK", null)
+                    .show();
             return;
         }
         if (targetPackage == null || targetPackage.isEmpty()) {
