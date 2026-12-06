@@ -24,6 +24,9 @@ final class Native {
 
     static native String diagnostics();
 
+    /** Why the last native call failed, or "" — a JNI call cannot throw across the boundary. */
+    static native String lastError();
+
     static native void shutdown();
 
     static {

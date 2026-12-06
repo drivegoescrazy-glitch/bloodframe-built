@@ -6,8 +6,8 @@
      the display's refresh rate. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.bloodframe.overlay"
-    android:versionCode="5"
-    android:versionName="3.0">
+    android:versionCode="6"
+    android:versionName="3.1">
 
     <!-- Installs on Android 10+, but frame generation runs on Android 12+: Android 14+ uses
          single-app capture, Android 12-13 capture the whole screen with the overlay excluded via
@@ -29,6 +29,7 @@
     </queries>
 
     <application
+        android:name=".OverlayApp"
         android:label="Bloodframe Overlay"
         android:allowBackup="false"
         android:extractNativeLibs="true"

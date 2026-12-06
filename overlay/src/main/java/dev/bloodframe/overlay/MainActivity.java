@@ -84,6 +84,17 @@ public final class MainActivity extends Activity {
         status.setPadding(0, 0, 0, pad);
         root.addView(status);
 
+        String crash = readCrashLog();
+        if (crash != null) {
+            TextView crashView = new TextView(this);
+            crashView.setText("Last crash — include this when reporting a problem:\n" + crash);
+            crashView.setTextSize(11);
+            crashView.setTypeface(android.graphics.Typeface.MONOSPACE);
+            crashView.setTextIsSelectable(true);
+            crashView.setPadding(0, 0, 0, pad);
+            root.addView(crashView);
+        }
+
         root.addView(button("1. Allow drawing over other apps", v -> requestOverlay()));
         root.addView(button("2. Download MAKO-FG model (external, CC BY-NC 4.0)", v -> downloadModel()));
 
@@ -207,6 +218,26 @@ public final class MainActivity extends Activity {
         if (appLabels.isEmpty()) {
             appLabels.add("(no launchable apps found)");
             appPackages.add("");
+        }
+    }
+
+    /** The uncaught exception {@link OverlayApp} recorded, if the last run crashed. */
+    private String readCrashLog() {
+        java.io.File file = new java.io.File(getFilesDir(), OverlayApp.CRASH_FILE);
+        if (!file.isFile()) {
+            return null;
+        }
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(file), "UTF-8"))) {
+            StringBuilder text = new StringBuilder();
+            String line;
+            int lines = 0;
+            while ((line = reader.readLine()) != null && lines++ < 24) {
+                text.append(line).append('\n');
+            }
+            return text.toString().trim();
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

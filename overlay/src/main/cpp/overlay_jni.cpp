@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -120,10 +121,16 @@ GLuint buildProgram() {
     return program;
 }
 
-AHardwareBuffer* allocateBuffer(int width, int height, uint64_t usage, const char* what) {
-    // The library reports the usage it needs; GL needs sampled (and, for the inputs, framebuffer) on
-    // top of that. Fall back to the plain request if a device rejects the combination.
-    const uint64_t candidates[] = {usage | kGpuSampled | kGpuFramebuffer, usage | kGpuSampled, usage};
+AHardwareBuffer* allocateBuffer(int width, int height, uint64_t usage, const char* what,
+                                bool framebuffer) {
+    // The library reports the usage it needs; GL needs sampled on top of that, and the inputs are
+    // also rendered into through a framebuffer. Outputs are only sampled. Fall back to simpler
+    // combinations if a device rejects one (Adreno rejects some mixed usages).
+    uint64_t candidates[3] = {
+            usage | kGpuSampled | (framebuffer ? kGpuFramebuffer : 0),
+            usage | kGpuSampled,
+            usage,
+    };
     for (uint64_t candidate : candidates) {
         AHardwareBuffer_Desc desc{};
         desc.width = uint32_t(width);
@@ -186,6 +193,8 @@ struct Engine {
     double spacing = 0;
     double lastCapture = 0;
     bool mustDraw = true;
+    std::atomic<bool> initialized{false};
+    std::string lastError;
 
     // EGL entry points
     PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC getNativeClientBuffer = nullptr;
@@ -205,7 +214,9 @@ struct Engine {
     bool loadLibrary() {
         library = dlopen("libbloodframe.so", RTLD_NOW | RTLD_LOCAL);
         if (library == nullptr) {
-            LOGE("dlopen(libbloodframe.so): %s", dlerror());
+            const char* reason = dlerror();
+            lastError = std::string("dlopen(libbloodframe.so): ") + (reason ? reason : "unknown");
+            LOGE("%s", lastError.c_str());
             return false;
         }
         initV2 = reinterpret_cast<decltype(initV2)>(dlsym(library, "bb_lsfg_init_v2"));
@@ -224,6 +235,8 @@ struct Engine {
         generation = generations < 1 ? 1 : (generations > 3 ? 3 : generations);
         frameWidth = width;
         frameHeight = height;
+        lastError.clear();
+        initialized.store(false);
         if (!loadLibrary()) {
             return false;
         }
@@ -242,21 +255,50 @@ struct Engine {
             return false;
         }
         uint32_t count = 0;
-        vkEnumeratePhysicalDevices(instance, &count, nullptr);
-        if (count == 0) {
+        VkResult enumerate = vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        if (enumerate != VK_SUCCESS || count == 0) {
             vkDestroyInstance(instance, nullptr);
-            LOGE("no Vulkan physical device");
+            lastError = "no Vulkan physical device";
+            LOGE("%s", lastError.c_str());
             return false;
         }
         std::vector<VkPhysicalDevice> devices(count);
         vkEnumeratePhysicalDevices(instance, &count, devices.data());
+        VkPhysicalDevice chosen = VK_NULL_HANDLE;
+        VkPhysicalDeviceProperties chosenProperties{};
+        int chosenScore = -100;
+        for (VkPhysicalDevice device : devices) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(device, &properties);
+            int score = 0;
+            switch (properties.deviceType) {
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: score = 3; break;
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: score = 2; break;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: score = 1; break;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU: score = -1; break;
+                default: score = 0; break;
+            }
+            LOGI("Vulkan device: %s type=%d api=%u.%u.%u", properties.deviceName,
+                 int(properties.deviceType), VK_VERSION_MAJOR(properties.apiVersion),
+                 VK_VERSION_MINOR(properties.apiVersion), VK_VERSION_PATCH(properties.apiVersion));
+            if (score > chosenScore) {
+                chosenScore = score;
+                chosen = device;
+                chosenProperties = properties;
+            }
+        }
+        if (chosen == VK_NULL_HANDLE) {
+            chosen = devices[0];
+            vkGetPhysicalDeviceProperties(chosen, &chosenProperties);
+        }
         VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         properties.pNext = &ids;
-        vkGetPhysicalDeviceProperties2(devices[0], &properties);
+        vkGetPhysicalDeviceProperties2(chosen, &properties);
         std::memcpy(deviceUuid, ids.deviceUUID, 16);
         std::memcpy(driverUuid, ids.driverUUID, 16);
-        LOGI("host device: %s", properties.properties.deviceName);
+        LOGI("host device: %s (selected %s)", properties.properties.deviceName,
+             chosenProperties.deviceName);
         vkDestroyInstance(instance, nullptr);
 
         BbLsfgConfigV2 config{};
@@ -277,31 +319,60 @@ struct Engine {
 
         BbLsfgInfo info{};
         char error[1024]{};
-        if (initV2(&config, &info, error, sizeof(error)) != 0) {
-            LOGE("bb_lsfg_init_v2: %s", error);
+        int initResult = -1;
+        try {
+            initResult = initV2(&config, &info, error, sizeof(error));
+        } catch (const std::exception& e) {
+            lastError = std::string("bb_lsfg_init_v2 exception: ") + e.what();
+            LOGE("%s", lastError.c_str());
+            return false;
+        } catch (...) {
+            lastError = "bb_lsfg_init_v2 threw an unknown exception";
+            LOGE("%s", lastError.c_str());
+            return false;
+        }
+        if (initResult != 0) {
+            lastError = std::string("bb_lsfg_init_v2: ") + error;
+            LOGE("%s", lastError.c_str());
             return false;
         }
         LOGI("MAKO initialized: sync_fd_ok=%d input_copy=%d output_copy=%d", info.sync_fd_ok,
              info.input_copy, info.output_copy);
 
         for (int i = 0; i < 2; ++i) {
-            inputs[i] = allocateBuffer(width, height, uint64_t(info.input_ahb_usage), "input");
+            inputs[i] = allocateBuffer(width, height, uint64_t(info.input_ahb_usage), "input",
+                                       true);
             if (inputs[i] == nullptr) {
+                lastError = "could not allocate the input AHardwareBuffer";
                 return false;
             }
         }
         for (int i = 0; i < generation; ++i) {
-            outputs[i] = allocateBuffer(width, height, uint64_t(info.output_ahb_usage), "output");
+            outputs[i] = allocateBuffer(width, height, uint64_t(info.output_ahb_usage), "output",
+                                        false);
             if (outputs[i] == nullptr) {
+                lastError = "could not allocate the output AHardwareBuffer";
                 return false;
             }
         }
-        context = createContext(inputs[0], inputs[1], outputs, uint32_t(generation), uint32_t(width),
-                                uint32_t(height), 37, error, sizeof(error));
-        if (context < 0) {
-            LOGE("bb_lsfg_create_context: %s", error);
+        try {
+            context = createContext(inputs[0], inputs[1], outputs, uint32_t(generation),
+                                    uint32_t(width), uint32_t(height), 37, error, sizeof(error));
+        } catch (const std::exception& e) {
+            lastError = std::string("bb_lsfg_create_context exception: ") + e.what();
+            LOGE("%s", lastError.c_str());
+            return false;
+        } catch (...) {
+            lastError = "bb_lsfg_create_context threw an unknown exception";
+            LOGE("%s", lastError.c_str());
             return false;
         }
+        if (context < 0) {
+            lastError = std::string("bb_lsfg_create_context: ") + error;
+            LOGE("%s", lastError.c_str());
+            return false;
+        }
+        initialized.store(true);
         return true;
     }
 
@@ -319,13 +390,15 @@ struct Engine {
         imageTargetTexture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
                 eglGetProcAddress("glEGLImageTargetTexture2DOES"));
         if (!getNativeClientBuffer || !createImage || !destroyImage || !imageTargetTexture) {
-            LOGE("required EGL/GL extensions are missing");
+            lastError = "required EGL/GL extensions are missing";
+            LOGE("%s", lastError.c_str());
             return false;
         }
 
         display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
-            LOGE("eglInitialize failed: 0x%x", eglGetError());
+            lastError = "eglInitialize failed";
+            LOGE("%s: 0x%x", lastError.c_str(), eglGetError());
             display = EGL_NO_DISPLAY;
             return false;
         }
@@ -336,7 +409,8 @@ struct Engine {
         EGLConfig config = nullptr;
         EGLint configCount = 0;
         if (!eglChooseConfig(display, configAttribs, &config, 1, &configCount) || configCount == 0) {
-            LOGE("eglChooseConfig failed");
+            lastError = "eglChooseConfig failed";
+            LOGE("%s", lastError.c_str());
             return false;
         }
         surface = eglCreateWindowSurface(display, config, window, nullptr);
@@ -344,7 +418,8 @@ struct Engine {
         glContext = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttribs);
         if (surface == EGL_NO_SURFACE || glContext == EGL_NO_CONTEXT ||
             !eglMakeCurrent(display, surface, surface, glContext)) {
-            LOGE("EGL surface/context setup failed: 0x%x", eglGetError());
+            lastError = "EGL surface/context setup failed";
+            LOGE("%s: 0x%x", lastError.c_str(), eglGetError());
             return false;
         }
         eglSwapInterval(display, 1);
@@ -375,7 +450,8 @@ struct Engine {
             glBindFramebuffer(GL_FRAMEBUFFER, inputFbo[i]);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, inputTex[i], 0);
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-                LOGE("input framebuffer %d incomplete", i);
+                lastError = "input framebuffer incomplete";
+                LOGE("%s %d", lastError.c_str(), i);
                 return false;
             }
         }
@@ -466,13 +542,30 @@ struct Engine {
 
         BbLsfgPresent output{};
         char error[512]{};
-        if (present(context, -1, uint32_t(generation), &output, error, sizeof(error)) != 0) {
-            LOGE("bb_lsfg_present: %s", error);
+        int presentResult = -1;
+        try {
+            presentResult = present(context, -1, uint32_t(generation), &output, error, sizeof(error));
+        } catch (const std::exception& e) {
+            lastError = std::string("bb_lsfg_present exception: ") + e.what();
+            LOGE("%s", lastError.c_str());
+            return;
+        } catch (...) {
+            lastError = "bb_lsfg_present threw an unknown exception";
+            LOGE("%s", lastError.c_str());
+            return;
+        }
+        if (presentResult != 0) {
+            lastError = std::string("bb_lsfg_present: ") + error;
+            LOGE("%s", lastError.c_str());
             return;
         }
         if (output.gpu_synced) {
-            if (wait(context, 5000000000ull) != 0) {
-                LOGE("bb_lsfg_wait timed out");
+            try {
+                if (wait(context, 5000000000ull) != 0) {
+                    LOGE("bb_lsfg_wait timed out");
+                }
+            } catch (...) {
+                LOGE("bb_lsfg_wait threw");
             }
             for (int fd : output.out_ready_fd) {
                 if (fd >= 0) {
@@ -558,13 +651,23 @@ struct Engine {
     }
 
     bool ensureGlFor(ANativeWindow* incoming) {
-        if (window != nullptr) {
-            ANativeWindow_release(window);
+        // A new window invalidates the EGLSurface that was created for the old one. Keeping that
+        // surface while its ANativeWindow is released is a use-after-free in eglSwapBuffers; this is
+        // what can happen when a 120 Hz mode switch or a second display re-creates the overlay.
+        if (window != nullptr || display != EGL_NO_DISPLAY) {
+            teardownGl();
+            if (window != nullptr) {
+                ANativeWindow_release(window);
+                window = nullptr;
+            }
         }
         window = incoming;
         if (!ensureGl()) {
-            ANativeWindow_release(window);
-            window = nullptr;
+            teardownGl();
+            if (window != nullptr) {
+                ANativeWindow_release(window);
+                window = nullptr;
+            }
             return false;
         }
         return true;
@@ -634,18 +737,25 @@ struct Engine {
     }
 
     void releaseAll() {
-        if (running.load()) {
-            running.store(false);
-            if (renderThread.joinable()) {
-                renderThread.join();
-            }
+        initialized.store(false);
+        running.store(false);
+        if (renderThread.joinable()) {
+            renderThread.join();
         }
         if (context >= 0) {
-            destroyContext(context);
+            try {
+                destroyContext(context);
+            } catch (...) {
+                LOGE("bb_lsfg_destroy_context threw");
+            }
             context = -1;
         }
         if (shutdownLib) {
-            shutdownLib();
+            try {
+                shutdownLib();
+            } catch (...) {
+                LOGE("bb_lsfg_shutdown threw");
+            }
         }
         for (int i = 0; i < 2; ++i) {
             if (inputs[i]) {
@@ -698,7 +808,7 @@ JNIEXPORT void JNICALL
 Java_dev_bloodframe_overlay_Native_setSurface(JNIEnv* env, jclass, jobject surface, jint width,
                                               jint height) {
     std::lock_guard<std::mutex> lock(engineLock);
-    if (surface == nullptr) {
+    if (surface == nullptr || !engine.initialized.load()) {
         return;
     }
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
@@ -738,6 +848,10 @@ Java_dev_bloodframe_overlay_Native_onCapture(JNIEnv* env, jclass, jobject buffer
     }
     AHardwareBuffer_acquire(nativeBuffer);
     std::lock_guard<std::mutex> lock(engine.captureMutex);
+    if (!engine.initialized.load()) {
+        AHardwareBuffer_release(nativeBuffer);
+        return;
+    }
     if (engine.pendingCapture != nullptr) {
         AHardwareBuffer_release(engine.pendingCapture);
     }
@@ -752,6 +866,12 @@ Java_dev_bloodframe_overlay_Native_diagnostics(JNIEnv* env, jclass) {
         return env->NewStringUTF("not initialized");
     }
     return env->NewStringUTF(text);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_bloodframe_overlay_Native_lastError(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    return env->NewStringUTF(engine.lastError.c_str());
 }
 
 JNIEXPORT void JNICALL

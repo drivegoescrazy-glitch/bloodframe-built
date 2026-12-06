@@ -59,6 +59,16 @@ on the ongoing notification.
 - The JNI engine (`src/main/cpp/overlay_jni.cpp`) `dlopen`s `libbloodframe.so`, initializes
   `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` on the host's own Vulkan driver, and
   allocates the two input and N output `AHardwareBuffer`s with the usage the library reports.
+- The overlay window also sets `PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED` (1 << 1, the flag AOSP's
+  own `OverlayDisplayWindow` uses). A window added by a service is not hardware accelerated by
+  default, and a `TextureView` without a hardware layer draws nothing — the overlay stayed black
+  while frames were produced, which is what generation looked like on the AYN Thor (Android 13).
+- Whenever the `TextureView`'s surface is created, re-created or resized (a 120 Hz mode switch, a
+  rotation, the second display), the engine tears down its EGL display/surface/context and rebuilds
+  them for the new `ANativeWindow`, instead of swapping into the released one.
+- Failures are reported instead of crashing silently: C++ exceptions from the library are caught,
+  `Native.lastError()` is shown on the setup screen, and uncaught Java exceptions are written to
+  `last-crash.txt` and shown there after a restart.
 - The render thread copies each captured frame into the alternating input buffer with GLES
   (`eglGetNativeClientBufferANDROID` + `eglCreateImageKHR`), calls `bb_lsfg_present` and
   `bb_lsfg_wait`, then queues the real frame followed by the generated outputs, spaced evenly over
@@ -93,7 +103,10 @@ is passed. Needs NDK r27+, SDK platform 34 + build-tools 34, JDK 17, cmake, ninj
 - **Not tested on a device by the release build.** The capture → AHB → MAKO → GL path compiles, but
   the app has not been run on hardware by the person who built it; expect the first device run to
   need fixes (the vertical orientation of the overlay is one known thing: `kFlipDisplay` in
-  `overlay_jni.cpp`).
+  `overlay_jni.cpp`). v6's Thor fixes (forced window acceleration, EGL rebuild on surface change,
+  crash log) are code-level; they have not been confirmed on an AYN Thor here. If it still fails,
+  the setup screen's status line and `last-crash.txt` plus `adb logcat -s bhoverlay` are what say
+  why.
 - One frame of extra latency: you see the captured frame, not the game's own swapchain.
 - No cross-API fence between Vulkan and GL is explicit; it relies on the driver's implicit
   synchronization for `AHardwareBuffer`s.

@@ -62,6 +62,8 @@ public final class OverlayService extends Service {
 
     private static final String CHANNEL = "framegen";
     private static final int NOTIFICATION_ID = 1;
+    /** WindowManager.LayoutParams private flag 1 << 1, set by AOSP's own OverlayDisplayWindow. */
+    private static final int PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED = 0x00000002;
     private static final int PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE = 0x00080000;
 
     private MediaProjection projection;
@@ -76,6 +78,7 @@ public final class OverlayService extends Service {
     private int width;
     private int height;
     private boolean running;
+    private volatile boolean destroyed;
     private volatile long lastFrameMs;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -89,6 +92,14 @@ public final class OverlayService extends Service {
             boolean fresh = SystemClock.elapsedRealtime() - lastFrameMs < 1500;
             if (overlayRoot != null) {
                 overlayRoot.setVisibility(fresh ? View.VISIBLE : View.INVISIBLE);
+            }
+            try {
+                String nativeError = Native.lastError();
+                if (nativeError != null && !nativeError.isEmpty()) {
+                    lastStatus = "native error: " + nativeError;
+                }
+            } catch (Throwable ignored) {
+                // The engine is gone; onDestroy is already running.
             }
             mainHandler.postDelayed(this, 400);
         }
@@ -147,15 +158,29 @@ public final class OverlayService extends Service {
         }
         try {
             start(intent);
-        } catch (Exception e) {
-            lastStatus = "failed: " + e;
+        } catch (Throwable t) {
+            lastStatus = "failed: " + describe(t);
             Toast.makeText(this, lastStatus, Toast.LENGTH_LONG).show();
             stopSelf();
         }
         return START_NOT_STICKY;
     }
 
+    /** The message a throwable should show; a JNI UnsatisfiedLinkError has none. */
+    private static String describe(Throwable t) {
+        String message = t.getMessage();
+        return message == null || message.isEmpty() ? t.toString() : message;
+    }
+
+    /** Reports a runtime failure and stops, so a broken overlay does not stay on screen. */
+    private void fail(String message) {
+        lastStatus = "failed: " + message;
+        Toast.makeText(this, lastStatus, Toast.LENGTH_LONG).show();
+        mainHandler.post(this::stopSelf);
+    }
+
     private void start(Intent intent) {
+        destroyed = false;
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -174,7 +199,9 @@ public final class OverlayService extends Service {
 
         String modelPath = ModelFetcher.modelDir(this).getAbsolutePath();
         if (!Native.init(modelPath, width, height, generation, flow, performance, fp16)) {
-            throw new IllegalStateException("bb_lsfg_init_v2 failed; see logcat (bhoverlay)");
+            String detail = Native.lastError();
+            throw new IllegalStateException("MAKO-FG init failed"
+                    + (detail == null || detail.isEmpty() ? " (see logcat, tag bhoverlay)" : ": " + detail));
         }
 
         captureThread = new HandlerThread("capture");
@@ -207,6 +234,9 @@ public final class OverlayService extends Service {
                 if (buffer != null) {
                     Native.onCapture(buffer, image.getTimestamp());
                 }
+            } catch (Throwable t) {
+                // A failed JNI call must not take the whole process (and the game) down with it.
+                fail("capture: " + describe(t));
             } finally {
                 image.close();
             }
@@ -253,28 +283,51 @@ public final class OverlayService extends Service {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         params.preferredDisplayModeId = bestMode(windowManager.getDefaultDisplay());
 
-        // API 31+: tell WindowManager to keep this window out of screenshots and VirtualDisplays.
-        boolean flagApplied = applyExcludeFromCaptureFlag(params);
+        boolean flagApplied = applyPrivateFlags(params);
 
         overlayTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int w, int h) {
-                overlaySurface = new Surface(surfaceTexture);
-                Native.setSurface(overlaySurface, width, height);
-                applySkipScreenshot(overlayRoot);
-                ensurePassThrough();
+                if (destroyed) {
+                    return;
+                }
+                try {
+                    if (overlaySurface != null) {
+                        Native.clearSurface();
+                        overlaySurface.release();
+                    }
+                    overlaySurface = new Surface(surfaceTexture);
+                    Native.setSurface(overlaySurface, width, height);
+                    applySkipScreenshot(overlayRoot);
+                    ensurePassThrough();
+                } catch (Throwable t) {
+                    fail("overlay surface: " + describe(t));
+                }
             }
 
             @Override
             public void onSurfaceTextureSizeChanged(SurfaceTexture surfaceTexture, int w, int h) {
-                if (overlaySurface != null) {
+                if (destroyed || overlaySurface == null) {
+                    return;
+                }
+                // A size change (120 Hz mode switch, rotation, second display) re-creates the buffer
+                // queue; the engine must rebuild its EGLSurface instead of drawing into the old one.
+                try {
                     Native.setSurface(overlaySurface, w, h);
+                } catch (Throwable t) {
+                    fail("overlay resize: " + describe(t));
                 }
             }
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
-                Native.clearSurface();
+                if (!destroyed) {
+                    try {
+                        Native.clearSurface();
+                    } catch (Throwable ignored) {
+                        // the engine is already gone
+                    }
+                }
                 if (overlaySurface != null) {
                     overlaySurface.release();
                     overlaySurface = null;
@@ -325,20 +378,31 @@ public final class OverlayService extends Service {
         }
     }
 
-    /** PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE on WindowManager.LayoutParams, API 31+. */
-    private boolean applyExcludeFromCaptureFlag(WindowManager.LayoutParams params) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return false;
-        }
+    /**
+     * Private window flags set before the window is added:
+     *   - PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED (1 << 1): a window added by a service is not
+     *     hardware accelerated by default. A TextureView without a hardware layer draws nothing
+     *     (surfaceTexture logs a warning and shows black), which is what made generation appear to
+     *     fail on the AYN Thor. AOSP's own OverlayDisplayWindow sets the same flag for this reason.
+     *   - PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE (0x00080000, API 31+): keeps the window out of a
+     *     whole-screen VirtualDisplay.
+     * Returns whether the capture-exclusion flag was applied.
+     */
+    private boolean applyPrivateFlags(WindowManager.LayoutParams params) {
+        boolean excluded = false;
         try {
             Field field = WindowManager.LayoutParams.class.getDeclaredField("privateFlags");
             field.setAccessible(true);
-            int value = field.getInt(params);
-            field.setInt(params, value | PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE);
-            return true;
+            int value = field.getInt(params) | PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                value |= PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE;
+                excluded = true;
+            }
+            field.setInt(params, value);
         } catch (Throwable ignored) {
-            return false;
+            // The exclusion also comes from setSkipScreenshot; acceleration is lost only here.
         }
+        return excluded;
     }
 
     /**
@@ -480,24 +544,14 @@ public final class OverlayService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        destroyed = true;
         mainHandler.removeCallbacks(watchdog);
         mainHandler.removeCallbacks(redraw);
-        Native.clearSurface();
-        Native.shutdown();
-        if (overlayRoot != null) {
-            try {
-                windowManager.removeView(overlayRoot);
-            } catch (Exception ignored) {
-                // already detached
-            }
-            overlayRoot = null;
-            overlayTexture = null;
-        }
-        if (overlaySurface != null) {
-            overlaySurface.release();
-            overlaySurface = null;
-        }
+        // Stop feeding the engine before anything is torn down: the render thread must not be inside
+        // eglSwapBuffers on a surface whose window is released, and the library must not still be
+        // producing frames when shutdown() runs.
         if (reader != null) {
+            reader.setOnImageAvailableListener(null, null);
             reader.close();
             reader = null;
         }
@@ -509,11 +563,34 @@ public final class OverlayService extends Service {
             projection.stop();
             projection = null;
         }
+        if (overlayRoot != null) {
+            try {
+                if (windowManager != null) {
+                    windowManager.removeView(overlayRoot);
+                }
+            } catch (Throwable ignored) {
+                // already detached
+            }
+            overlayRoot = null;
+            overlayTexture = null;
+        }
+        if (overlaySurface != null) {
+            overlaySurface.release();
+            overlaySurface = null;
+        }
+        try {
+            Native.clearSurface();
+            Native.shutdown();
+        } catch (Throwable t) {
+            lastStatus = "stop error: " + describe(t);
+        }
         if (captureThread != null) {
             captureThread.quitSafely();
             captureThread = null;
         }
-        lastStatus = "stopped";
+        if (!lastStatus.startsWith("failed") && !lastStatus.startsWith("stop error")) {
+            lastStatus = "stopped";
+        }
         super.onDestroy();
     }
 
