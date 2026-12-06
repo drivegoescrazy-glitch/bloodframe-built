@@ -12,11 +12,14 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
 
 - **Android 12 (API 31) or newer to generate frames.** Android 14+ uses the API 34 *single-app*
   capture. Android 12-13 can only capture the whole screen, so the overlay marks its own layer with
-  SurfaceFlinger's `eSkipScreenshot` flag (hidden `SurfaceControl.Transaction#setSkipScreenshot`,
-  added in Android 12, plus the private window flag on API 31+); the capture then sees the app
-  underneath instead of the overlay. If a device blocks that hidden API, the service stops with an
-  explanation instead of feeding the overlay back into itself. The APK installs on Android 10+
-  (minSdk 29); on Android 10-11 it opens and explains that generation needs 12+.
+  SurfaceFlinger's `SKIP_SCREENSHOT` flag (hidden `SurfaceControl.Transaction#setSkipScreenshot`,
+  added in Android 12); the capture then sees the app underneath instead of the overlay. Android 13
+  marks that call, `ViewRootImpl#getSurfaceControl` and even `VMRuntime#setHiddenApiExemptions` as
+  *blocked* non-SDK members for an app targeting 34, so the app looks them up from a native thread
+  with no Java frames instead of widening exemptions (see *How it works*). If a device refuses that
+  too, the service stops with the reason instead of feeding the overlay back into itself. The APK
+  installs on Android 10+ (minSdk 29); on Android 10-11 it opens and explains that generation needs
+  12+.
 - A Vulkan driver on which the MAKO-FG backend runs (the same requirement as the library; see
   `docs/MAKO_FG_ANDROID.md`).
 - "Display over other apps" permission, screen-capture consent, and a one-time download of the
@@ -53,12 +56,18 @@ on the ongoing notification.
   service sets the hidden `PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED` on the window params (a service
   window is not accelerated by default, and an accelerated TextureView is what draws at all). Once
   the window is attached it marks the window's root `SurfaceControl` with the hidden
-  `SurfaceControl.Transaction#setSkipScreenshot(false, true)`. SurfaceFlinger still draws it on the
-  physical display but skips it when composing the MediaProjection VirtualDisplay. Android 12-13
-  have no `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` (0x80000 is a system flag there), and both
-  `getSurfaceControl()` and `setSkipScreenshot()` are non-SDK members that an app targeting 34
-  cannot reach; the service therefore widens the runtime's hidden-API exemptions first. If that
-  fails, the service stops with an explanation instead of feeding the overlay into its own capture.
+  `SurfaceControl.Transaction#setSkipScreenshot(surface, true)`. SurfaceFlinger still draws it on the
+  physical display but skips that layer and its children when composing the MediaProjection
+  VirtualDisplay. Android 12-13 have no `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` (0x80000 is a
+  system flag there), and Android 13's non-SDK list marks `ViewRootImpl#getSurfaceControl`,
+  `SurfaceControl$Transaction#setSkipScreenshot` and `VMRuntime#setHiddenApiExemptions` as blocked.
+  ART allows a lookup only when the first stack frame that is not framework code is not the app's,
+  so `libbhoverlay.so` performs those lookups on a short-lived thread it attaches to the VM itself:
+  with no app frame on the stack they are allowed (the ChickenHook/RestrictionBypass mechanism,
+  documented for API 31-33), and the `Method` handed back to Java is invoked without a second
+  check. That is why the overlay no longer needs a process-wide exemption or a patched runtime. If a
+  device refuses the lookup as well, the service stops with the reason instead of feeding the
+  overlay into its own capture.
   A TextureView is used rather than a SurfaceView because a child SurfaceView surface would not
   inherit the window's exclusion flag.
 - The JNI engine (`src/main/cpp/overlay_jni.cpp`) `dlopen`s `libbloodframe.so`, initializes
@@ -107,12 +116,14 @@ is passed. Needs NDK r27+, SDK platform 34 + build-tools 34, JDK 17, cmake, ninj
 
 - **Android 12-13 rely on a hidden API for overlay exclusion.** Whole-screen MediaProjection records
   every visible window, including this overlay, and there is no public way to opt a window out.
-  The app uses SurfaceFlinger's `eSkipScreenshot` layer flag
-  (`SurfaceControl.Transaction#setSkipScreenshot`, added in Android 12) and
-  `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` to keep the overlay out of the capture. Those are
-  hidden APIs reached by reflection; if an OEM blocks them the service stops with a message rather
-  than feeding the overlay back into itself. Android 10-11 have no `setSkipScreenshot`, so
-  generation needs Android 12+ there (root/system-privileged capture is the fallback).
+  The app uses SurfaceFlinger's `SKIP_SCREENSHOT` layer flag
+  (`SurfaceControl.Transaction#setSkipScreenshot`, added in Android 12) to keep the overlay out of
+  the capture. Android 13 lists that call and `ViewRootImpl#getSurfaceControl` as blocked non-SDK
+  members for apps targeting 34; the native-thread lookup above gets past the caller check without
+  exempting or patching the rest of the process. If an OEM hardens the lookup as well, the service
+  stops with the reason rather than feeding the overlay back into itself. Android 10-11 have no
+  `setSkipScreenshot`, so generation needs Android 12+ there (root/system-privileged capture is the
+  fallback).
 - **Not tested on a device by the release build.** The capture → AHB → MAKO → GL path compiles, but
   the app has not been run on hardware by the person who built it; expect the first device run to
   need fixes (the vertical orientation of the overlay is one known thing: `kFlipDisplay` in

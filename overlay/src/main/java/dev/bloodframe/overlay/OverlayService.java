@@ -40,12 +40,11 @@ import java.lang.reflect.Method;
  * that does not take touches, so input still reaches the app below.
  *
  * The overlay is a TextureView (a child SurfaceView would not inherit the window's exclusion flag) and
- * is excluded from the capture itself with the hidden SurfaceFlinger flag eSkipScreenshot:
- *   - PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE (0x00080000) on the window params, API 31+;
- *   - SurfaceControl.Transaction#setSkipScreenshot(true) on the window's root SurfaceControl, API 29+.
- * That is what lets whole-screen MediaProjection work on Android 10-13: the capture sees the app
- * underneath instead of this overlay. Android 14+ additionally offers single-app capture, which
- * excludes the overlay by construction.
+ * is excluded from the capture itself with SurfaceFlinger's hidden SKIP_SCREENSHOT layer flag
+ * (SurfaceControl.Transaction#setSkipScreenshot(true) on the window's root SurfaceControl). That is
+ * what lets whole-screen MediaProjection work on Android 12-13: the capture sees the app underneath
+ * instead of this overlay. Android 14+ additionally offers single-app capture, which excludes the
+ * overlay by construction.
  */
 public final class OverlayService extends Service {
     static final String EXTRA_RESULT_CODE = "result_code";
@@ -65,6 +64,12 @@ public final class OverlayService extends Service {
     /** WindowManager.LayoutParams private flag 1 << 1, set by AOSP's own OverlayDisplayWindow. */
     private static final int PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED = 0x00000002;
     private static boolean hiddenApisExempted;
+    /** Hidden member handles fetched by libbhoverlay.so past the non-SDK blocklist. */
+    private static Method windowSurfaceControlMethod;
+    private static Method setSkipScreenshotMethod;
+    private static boolean hiddenApiHandlesLoaded;
+    /** Why the last exclusion attempt failed; shown instead of stopping silently. */
+    private static volatile String exclusionFailure = "";
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -120,34 +125,79 @@ public final class OverlayService extends Service {
 
     /**
      * Android 12-13 have no public way to keep one window out of a whole-screen capture. The only
-     * mechanism is the hidden SurfaceControl.Transaction#setSkipScreenshot together with the hidden
-     * ViewRootImpl#getSurfaceControl, and both are on the non-SDK blocklist for an app targeting
-     * API 34: the reflective lookups throw and the overlay ends up inside its own capture, which
-     * shows up as a rippling feedback loop with a frozen-looking screen. Widening the runtime's
-     * hidden-API exemptions first (the standard VMRuntime trick) is what makes the exclusion work on
-     * stock Android 12-13. If it fails, applySkipScreenshot() fails too and the service stops with an
-     * explanation rather than showing the loop.
+     * mechanism is SurfaceFlinger's SKIP_SCREENSHOT layer flag, which needs two hidden members:
+     * ViewRootImpl#getSurfaceControl (the window's own layer) and
+     * SurfaceControl.Transaction#setSkipScreenshot. Android 13's non-SDK list marks both as blocked
+     * for an app targeting API 34 — and VMRuntime#setHiddenApiExemptions as well, the call v8 tried
+     * to widen access with first, which is why v8 always ended at "this device blocks excluding the
+     * overlay".
+     *
+     * Java reflection cannot reach a blocked member from an app thread in any form since API 30: ART
+     * allows a lookup only when the first stack frame that is not framework code is not the app's.
+     * libbhoverlay.so therefore does those lookups on a short-lived thread it attaches to the VM
+     * itself, where there is no app frame to find, and hands the Method objects back; invoking a
+     * Method is not checked a second time. Nothing else in the process is patched or exempted.
      */
     private static void exemptHiddenApis() {
         if (hiddenApisExempted) {
             return;
         }
         hiddenApisExempted = true;
+        boolean widened = false;
         try {
-            Method forName = Class.class.getDeclaredMethod("forName", String.class);
-            Method getDeclaredMethod = Class.class.getDeclaredMethod("getDeclaredMethod",
-                    String.class, Class[].class);
-            Class<?> vmRuntimeClass = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
-            Method getRuntime = (Method) getDeclaredMethod.invoke(vmRuntimeClass, "getRuntime",
-                    new Class<?>[0]);
-            Object runtime = getRuntime.invoke(null);
-            Method setExemptions = (Method) getDeclaredMethod.invoke(vmRuntimeClass,
-                    "setHiddenApiExemptions", new Class<?>[]{String[].class});
-            setExemptions.invoke(runtime, (Object) new String[]{"L"});
-            android.util.Log.i("bhoverlay", "hidden API exemptions widened");
+            widened = Native.exemptHiddenApis();
         } catch (Throwable t) {
             android.util.Log.w("bhoverlay", "could not widen hidden API access", t);
         }
+        if (!widened) {
+            // Still worth a try on Android 10-11, where the exemption call is not blocked.
+            try {
+                Method forName = Class.class.getDeclaredMethod("forName", String.class);
+                Method getDeclaredMethod = Class.class.getDeclaredMethod("getDeclaredMethod",
+                        String.class, Class[].class);
+                Class<?> vmRuntimeClass = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+                Method getRuntime = (Method) getDeclaredMethod.invoke(vmRuntimeClass, "getRuntime",
+                        new Class<?>[0]);
+                Object runtime = getRuntime.invoke(null);
+                Method setExemptions = (Method) getDeclaredMethod.invoke(vmRuntimeClass,
+                        "setHiddenApiExemptions", new Class<?>[]{String[].class});
+                setExemptions.invoke(runtime, (Object) new String[]{"L"});
+                android.util.Log.i("bhoverlay", "hidden API exemptions widened from Java");
+            } catch (Throwable t) {
+                android.util.Log.w("bhoverlay", "no hidden API exemptions on this build", t);
+            }
+        }
+        loadHiddenApiHandles();
+    }
+
+    /**
+     * Fetches the two blocked members themselves through the same native lookup. They work even when
+     * the exemption call is refused: a Method obtained that way is invoked without another check.
+     */
+    private static void loadHiddenApiHandles() {
+        if (hiddenApiHandlesLoaded) {
+            return;
+        }
+        hiddenApiHandlesLoaded = true;
+        try {
+            Object value = Native.windowSurfaceControlMethod();
+            if (value instanceof Method) {
+                windowSurfaceControlMethod = (Method) value;
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "no hidden getSurfaceControl handle", t);
+        }
+        try {
+            Object value = Native.setSkipScreenshotMethod();
+            if (value instanceof Method) {
+                setSkipScreenshotMethod = (Method) value;
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "no hidden setSkipScreenshot handle", t);
+        }
+        android.util.Log.i("bhoverlay", "hidden API handles: getSurfaceControl="
+                + (windowSurfaceControlMethod != null)
+                + ", setSkipScreenshot=" + (setSkipScreenshotMethod != null));
     }
 
     @Override
@@ -393,20 +443,29 @@ public final class OverlayService extends Service {
         }
 
         // The window's SurfaceControl only exists after relayout, so retry the exclusion call.
-        for (int delay : new int[]{50, 200, 600, 1200}) {
+        for (int delay : new int[]{50, 200, 600, 1200, 2000, 3200}) {
             mainHandler.postDelayed(() -> applySkipScreenshot(overlayRoot), delay);
         }
         if (Build.VERSION.SDK_INT < 34) {
             // Without exclusion the capture sees this overlay and feeds it back into itself forever.
             mainHandler.postDelayed(() -> {
                 if (running && !captureExclusionOk) {
-                    lastStatus = "this device blocks excluding the overlay from whole-screen capture "
-                            + "(the hidden setSkipScreenshot call is unavailable), so generation "
-                            + "would feed the overlay back into itself";
+                    String reason = exclusionFailure.isEmpty()
+                            ? "the hidden setSkipScreenshot call is unavailable" : exclusionFailure;
+                    String detail = "";
+                    try {
+                        detail = Native.hiddenApiDiagnostics();
+                    } catch (Throwable ignored) {
+                        // the library is gone
+                    }
+                    lastStatus = "could not exclude the overlay from the capture: " + reason
+                            + (detail == null || detail.isEmpty() ? "" : " [" + detail.trim() + "]")
+                            + " — generation would feed the overlay back into itself";
                     Toast.makeText(this, lastStatus, Toast.LENGTH_LONG).show();
+                    android.util.Log.w("bhoverlay", lastStatus);
                     stopSelf();
                 }
-            }, 2500);
+            }, 4000);
         }
     }
 
@@ -440,26 +499,25 @@ public final class OverlayService extends Service {
         if (surfaceControl == null) {
             return false;
         }
+        Method method = setSkipScreenshotMethod;
+        if (method == null) {
+            method = findMethod(SurfaceControl.Transaction.class, "setSkipScreenshot",
+                    SurfaceControl.class, boolean.class);
+        }
+        if (method == null) {
+            exclusionFailure = "SurfaceControl.Transaction#setSkipScreenshot is not on this build";
+            return false;
+        }
         try {
             SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
-            Method method = findMethod(SurfaceControl.Transaction.class, "setSkipScreenshot",
-                    SurfaceControl.class, boolean.class);
-            if (method != null) {
-                method.invoke(transaction, surfaceControl, true);
-            } else {
-                // Android 14 shape of the hidden call.
-                method = findMethod(SurfaceControl.Transaction.class, "setSkipScreenshot",
-                        boolean.class);
-                if (method == null) {
-                    return false;
-                }
-                method.invoke(transaction, true);
-            }
+            method.invoke(transaction, surfaceControl, true);
             transaction.apply();
             captureExclusionOk = true;
+            exclusionFailure = "";
             android.util.Log.i("bhoverlay", "overlay excluded from screen capture");
             return true;
         } catch (Throwable t) {
+            exclusionFailure = describe(t);
             android.util.Log.w("bhoverlay", "setSkipScreenshot failed", t);
             return false;
         }
@@ -470,7 +528,14 @@ public final class OverlayService extends Service {
         try {
             Object viewRootImpl = invokeHidden(view, "getViewRootImpl");
             if (viewRootImpl == null) {
+                exclusionFailure = "the overlay window is not attached yet";
                 return null;
+            }
+            if (windowSurfaceControlMethod != null) {
+                Object value = windowSurfaceControlMethod.invoke(viewRootImpl);
+                if (value instanceof SurfaceControl && ((SurfaceControl) value).isValid()) {
+                    return (SurfaceControl) value;
+                }
             }
             Object value = invokeHidden(viewRootImpl, "getSurfaceControl");
             if (value instanceof SurfaceControl && ((SurfaceControl) value).isValid()) {
@@ -492,6 +557,10 @@ public final class OverlayService extends Service {
             }
         } catch (Throwable t) {
             android.util.Log.w("bhoverlay", "could not reach the window SurfaceControl", t);
+            exclusionFailure = describe(t);
+        }
+        if (exclusionFailure.isEmpty()) {
+            exclusionFailure = "the overlay window has no SurfaceControl";
         }
         return null;
     }

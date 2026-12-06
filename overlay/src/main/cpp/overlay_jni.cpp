@@ -850,6 +850,219 @@ struct Engine {
     }
 };
 
+// --- hidden-API bootstrap ---------------------------------------------------
+//
+// Keeping the overlay out of a whole-screen capture on Android 12-13 needs two members that Android
+// 13's non-SDK list marks "blocked" for an app targeting API 34:
+//   - android.view.ViewRootImpl#getSurfaceControl(), the overlay window's own layer;
+//   - android.view.SurfaceControl$Transaction#setSkipScreenshot(SurfaceControl, boolean), which sets
+//     SurfaceFlinger's SKIP_SCREENSHOT flag (0x40) on that layer. A flagged layer still shows on the
+//     physical display but is left out of mirroring, screen recording and screenshots.
+// Android 13 also blocks dalvik.system.VMRuntime#setHiddenApiExemptions, which is what v8 used to try
+// to reach the other two, and the Java meta-reflection trick that reached blocked members before API
+// 30 no longer works for an app targeting 30+.
+//
+// ART decides whether a lookup is allowed by walking the call stack down to the first frame that is
+// not framework code. A lookup made from a thread that native code attached to the VM has no java
+// frame to find, so it is allowed; the resulting java.lang.reflect.Method is then invoked by the app
+// without a second check. That is the ChickenHook/RestrictionBypass mechanism, documented as working
+// on API 31-33 (see OverlayService's exclusion notes).
+std::string g_hiddenApiError;
+
+std::string describePendingException(JNIEnv* env) {
+    if (!env->ExceptionCheck()) {
+        return {};
+    }
+    jthrowable thrown = env->ExceptionOccurred();
+    env->ExceptionClear();
+    std::string text;
+    if (thrown != nullptr) {
+        jclass throwableClass = env->FindClass("java/lang/Throwable");
+        jmethodID toString = nullptr;
+        if (throwableClass != nullptr) {
+            toString = env->GetMethodID(throwableClass, "toString", "()Ljava/lang/String;");
+        }
+        jstring description = nullptr;
+        if (toString != nullptr) {
+            description = (jstring) env->CallObjectMethod(thrown, toString);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        if (description != nullptr) {
+            const char* utf = env->GetStringUTFChars(description, nullptr);
+            if (utf != nullptr) {
+                text = utf;
+                env->ReleaseStringUTFChars(description, utf);
+            }
+            env->DeleteLocalRef(description);
+        }
+        if (throwableClass != nullptr) {
+            env->DeleteLocalRef(throwableClass);
+        }
+        env->DeleteLocalRef(thrown);
+    }
+    return text;
+}
+
+// Runs the body on a brand-new thread attached straight to the VM. `error` is written by that thread
+// and read after join(), so no other synchronisation is needed.
+template <typename Body>
+bool onFreshNativeThread(JNIEnv* caller, Body body, std::string& error) {
+    JavaVM* vm = nullptr;
+    if (caller->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
+        error = "no JavaVM";
+        return false;
+    }
+    bool attached = false;
+    try {
+        std::thread([&]() {
+            JNIEnv* env = nullptr;
+            if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
+                error = "could not attach a native thread to the VM";
+                return;
+            }
+            attached = true;
+            try {
+                body(env);
+            } catch (const std::exception& e) {
+                error = std::string("hidden-API lookup threw: ") + e.what();
+            } catch (...) {
+                error = "hidden-API lookup threw";
+            }
+            vm->DetachCurrentThread();
+        }).join();
+    } catch (const std::exception& e) {
+        error = std::string("could not start a native thread: ") + e.what();
+    } catch (...) {
+        error = "could not start a native thread";
+    }
+    return attached;
+}
+
+// Class.getDeclaredMethod for a member the blocklist hides, done on a frame-less thread.
+// A null entry in paramClasses means the boolean primitive.
+jobject hiddenDeclaredMethod(JNIEnv* caller, const char* className, const char* methodName,
+                             const char* const* paramClasses, int paramCount,
+                             std::string& error) {
+    jobject result = nullptr;
+    onFreshNativeThread(caller, [&](JNIEnv* env) {
+        jclass target = env->FindClass(className);
+        jclass classClass = env->FindClass("java/lang/Class");
+        if (target == nullptr || classClass == nullptr) {
+            error = describePendingException(env);
+            if (error.empty()) {
+                error = std::string("no ") + className;
+            }
+            return;
+        }
+        jmethodID getDeclaredMethod = env->GetMethodID(classClass, "getDeclaredMethod",
+                "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;");
+        if (getDeclaredMethod == nullptr) {
+            error = describePendingException(env);
+            return;
+        }
+        jobjectArray types = env->NewObjectArray(paramCount, classClass, nullptr);
+        for (int i = 0; i < paramCount; ++i) {
+            jclass type = nullptr;
+            if (paramClasses[i] != nullptr) {
+                type = env->FindClass(paramClasses[i]);
+            } else {
+                jclass boxed = env->FindClass("java/lang/Boolean");
+                jfieldID primitive = nullptr;
+                if (boxed != nullptr) {
+                    primitive = env->GetStaticFieldID(boxed, "TYPE", "Ljava/lang/Class;");
+                }
+                if (primitive != nullptr) {
+                    type = (jclass) env->GetStaticObjectField(boxed, primitive);
+                }
+            }
+            if (type == nullptr) {
+                error = describePendingException(env);
+                if (error.empty()) {
+                    error = std::string("no parameter type for ") + methodName;
+                }
+                return;
+            }
+            env->SetObjectArrayElement(types, i, type);
+        }
+        jobject method = env->CallObjectMethod(target, getDeclaredMethod,
+                env->NewStringUTF(methodName), types);
+        if (method == nullptr) {
+            error = describePendingException(env);
+            if (error.empty()) {
+                error = std::string(className) + "#" + methodName + " is not declared";
+            }
+            return;
+        }
+        result = env->NewGlobalRef(method);
+    }, error);
+    return result;
+}
+
+// VMRuntime#setHiddenApiExemptions({"L"}) — everything hidden becomes reachable for plain reflection.
+// Only a bonus: the two Method objects above already work without it.
+bool widenHiddenApiExemptions(JNIEnv* caller, std::string& error) {
+    bool widened = false;
+    onFreshNativeThread(caller, [&](JNIEnv* env) {
+        jclass classClass = env->FindClass("java/lang/Class");
+        jclass vmRuntime = env->FindClass("dalvik/system/VMRuntime");
+        jclass methodClass = env->FindClass("java/lang/reflect/Method");
+        jclass objectClass = env->FindClass("java/lang/Object");
+        jclass stringArrayClass = env->FindClass("[Ljava/lang/String;");
+        if (classClass == nullptr || vmRuntime == nullptr || methodClass == nullptr
+                || objectClass == nullptr || stringArrayClass == nullptr) {
+            error = describePendingException(env);
+            if (error.empty()) {
+                error = "reflection classes are missing";
+            }
+            return;
+        }
+        jmethodID getDeclaredMethod = env->GetMethodID(classClass, "getDeclaredMethod",
+                "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;");
+        jmethodID invoke = env->GetMethodID(methodClass, "invoke",
+                "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+        if (getDeclaredMethod == nullptr || invoke == nullptr) {
+            error = describePendingException(env);
+            return;
+        }
+        jobjectArray noTypes = env->NewObjectArray(0, classClass, nullptr);
+        jobjectArray noArguments = env->NewObjectArray(0, objectClass, nullptr);
+        jobjectArray exemptionTypes = env->NewObjectArray(1, classClass, nullptr);
+        env->SetObjectArrayElement(exemptionTypes, 0, stringArrayClass);
+        jobject getRuntime = env->CallObjectMethod(vmRuntime, getDeclaredMethod,
+                env->NewStringUTF("getRuntime"), noTypes);
+        jobject setExemptions = env->CallObjectMethod(vmRuntime, getDeclaredMethod,
+                env->NewStringUTF("setHiddenApiExemptions"), exemptionTypes);
+        if (getRuntime == nullptr || setExemptions == nullptr) {
+            error = describePendingException(env);
+            if (error.empty()) {
+                error = "setHiddenApiExemptions is not declared";
+            }
+            return;
+        }
+        jobject runtime = env->CallObjectMethod(getRuntime, invoke, nullptr, noArguments);
+        if (runtime == nullptr) {
+            error = describePendingException(env);
+            if (error.empty()) {
+                error = "VMRuntime.getRuntime() returned null";
+            }
+            return;
+        }
+        jobjectArray exemption = env->NewObjectArray(1, stringArrayClass, nullptr);
+        env->SetObjectArrayElement(exemption, 0, env->NewStringUTF("L"));
+        jobjectArray arguments = env->NewObjectArray(1, objectClass, nullptr);
+        env->SetObjectArrayElement(arguments, 0, exemption);
+        env->CallObjectMethod(setExemptions, invoke, runtime, arguments);
+        error = describePendingException(env);
+        if (!error.empty()) {
+            return;
+        }
+        widened = true;
+    }, error);
+    return widened;
+}
+
 Engine engine;
 std::mutex engineLock;
 
@@ -939,6 +1152,49 @@ JNIEXPORT jstring JNICALL
 Java_dev_bloodframe_overlay_Native_lastError(JNIEnv* env, jclass) {
     std::lock_guard<std::mutex> lock(engineLock);
     return env->NewStringUTF(engine.lastError.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_bloodframe_overlay_Native_exemptHiddenApis(JNIEnv* env, jclass) {
+    std::string error;
+    bool widened = widenHiddenApiExemptions(env, error);
+    if (widened) {
+        LOGI("hidden API exemptions widened");
+    } else {
+        LOGW("hidden API exemptions refused: %s", error.c_str());
+        g_hiddenApiError += "exemptions: " + error + "; ";
+    }
+    return widened ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jobject JNICALL
+Java_dev_bloodframe_overlay_Native_windowSurfaceControlMethod(JNIEnv* env, jclass) {
+    std::string error;
+    jobject method = hiddenDeclaredMethod(env, "android/view/ViewRootImpl", "getSurfaceControl",
+                                          nullptr, 0, error);
+    if (method == nullptr) {
+        LOGW("ViewRootImpl#getSurfaceControl lookup failed: %s", error.c_str());
+        g_hiddenApiError += "getSurfaceControl: " + error + "; ";
+    }
+    return method;
+}
+
+JNIEXPORT jobject JNICALL
+Java_dev_bloodframe_overlay_Native_setSkipScreenshotMethod(JNIEnv* env, jclass) {
+    static const char* const params[] = {"android/view/SurfaceControl", nullptr};
+    std::string error;
+    jobject method = hiddenDeclaredMethod(env, "android/view/SurfaceControl$Transaction",
+                                          "setSkipScreenshot", params, 2, error);
+    if (method == nullptr) {
+        LOGW("SurfaceControl.Transaction#setSkipScreenshot lookup failed: %s", error.c_str());
+        g_hiddenApiError += "setSkipScreenshot: " + error + "; ";
+    }
+    return method;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_bloodframe_overlay_Native_hiddenApiDiagnostics(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_hiddenApiError.c_str());
 }
 
 JNIEXPORT void JNICALL
