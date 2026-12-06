@@ -85,7 +85,7 @@ char error[1024]{};
 int result = bb_lsfg_init_v2(&v2, &info, error, sizeof(error));
 ```
 
-Use the returned input/output AHB usage flags to allocate two input and `generation_count` distinct output buffers. Then use the existing `bb_lsfg_create_context`, `present`, `wait`, `destroy_context` and `shutdown` functions. Model path strings need only survive initialization. Do not switch backends while initialized. Diagnostics identify `backend=mako-experimental` and `official_runtime=0`; `bb_lsfg_shader_set` returns `BB_LSFG_SET_MAKO_EXPERIMENTAL` (3).
+Use the returned input/output AHB usage flags to allocate two input and `generation_count` distinct output buffers. One caveat when the driver reports the direct-storage transport: the output usage then includes `AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER`, which Vulkan associates with storage images, but `AHardwareBuffer_allocate` only permits that flag with `AHARDWAREBUFFER_FORMAT_BLOB`. Allocate the RGBA8 outputs without it (clear the bit) — Qualcomm's allocator rejects the combination outright, and the Vulkan driver imports the tiled sampled/color buffer for the storage usage anyway. Then use the existing `bb_lsfg_create_context`, `present`, `wait`, `destroy_context` and `shutdown` functions. Model path strings need only survive initialization. Do not switch backends while initialized. Diagnostics identify `backend=mako-experimental` and `official_runtime=0`; `bb_lsfg_shader_set` returns `BB_LSFG_SET_MAKO_EXPERIMENTAL` (3).
 
 ## Verify
 

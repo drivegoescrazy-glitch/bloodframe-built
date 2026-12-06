@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <cstdint>
 #include <cstring>
@@ -121,31 +122,62 @@ GLuint buildProgram() {
     return program;
 }
 
-AHardwareBuffer* allocateBuffer(int width, int height, uint64_t usage, const char* what,
-                                bool framebuffer) {
-    // The library reports the usage it needs; GL needs sampled on top of that, and the inputs are
-    // also rendered into through a framebuffer. Outputs are only sampled. Fall back to simpler
-    // combinations if a device rejects one (Adreno rejects some mixed usages).
-    uint64_t candidates[3] = {
-            usage | kGpuSampled | (framebuffer ? kGpuFramebuffer : 0),
-            usage | kGpuSampled,
-            usage,
+// The library reports the AHB usage Vulkan's external-memory rules want. For a compute-written
+// (storage-image) output those rules add AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, but AHardwareBuffer
+// only allows that flag together with AHARDWAREBUFFER_FORMAT_BLOB: an RGBA8 buffer carrying it is
+// rejected by the allocator (on the Adreno 740 that is exactly "could not allocate the output
+// ahardwarebuffer"; the old retry list only ORed more bits, so it never dropped it). The buffers are
+// allocated as the tiled sampled/color images the Vulkan driver actually imports, and every rejected
+// combination is logged with its allocator status.
+AHardwareBuffer* allocateBuffer(int width, int height, uint64_t requested, const char* what,
+                                bool framebuffer, std::string& error) {
+    const uint64_t renderTarget = framebuffer ? kGpuFramebuffer : 0;
+    const uint64_t base = (requested & ~uint64_t(AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER))
+            | kGpuSampled;
+    const uint64_t candidates[] = {
+            base | renderTarget,                          // tiled, renderable and sampled
+            base,                                         // tiled, sampled
+            requested | kGpuSampled | renderTarget,       // the library's exact request
+            kGpuSampled | renderTarget,                   // minimal for GL
     };
-    for (uint64_t candidate : candidates) {
+    uint64_t tried[4]{};
+    int attempts = 0;
+    int lastStatus = 0;
+    for (uint64_t usage : candidates) {
+        bool duplicate = false;
+        for (int i = 0; i < attempts; ++i) {
+            if (tried[i] == usage) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        tried[attempts++] = usage;
+
         AHardwareBuffer_Desc desc{};
         desc.width = uint32_t(width);
         desc.height = uint32_t(height);
         desc.layers = 1;
         desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-        desc.usage = candidate;
+        desc.usage = usage;
         AHardwareBuffer* buffer = nullptr;
-        if (AHardwareBuffer_allocate(&desc, &buffer) == 0) {
-            LOGI("allocated %s %dx%d usage=0x%llx", what, width, height,
-                 static_cast<unsigned long long>(candidate));
+        const int status = AHardwareBuffer_allocate(&desc, &buffer);
+        LOGI("allocate %s %dx%d usage=0x%llx supported=%d status=%d", what, width, height,
+             static_cast<unsigned long long>(usage), AHardwareBuffer_isSupported(&desc), status);
+        if (status == 0) {
             return buffer;
         }
+        lastStatus = status;
     }
-    LOGE("could not allocate the %s AHardwareBuffer", what);
+    char text[256]{};
+    std::snprintf(text, sizeof(text),
+                  "could not allocate the %s AHardwareBuffer %dx%d: usage 0x%llx was rejected in "
+                  "every combination (last status %d)",
+                  what, width, height, static_cast<unsigned long long>(requested), lastStatus);
+    error = text;
+    LOGE("%s", error.c_str());
     return nullptr;
 }
 
@@ -339,19 +371,27 @@ struct Engine {
         LOGI("MAKO initialized: sync_fd_ok=%d input_copy=%d output_copy=%d", info.sync_fd_ok,
              info.input_copy, info.output_copy);
 
+        LOGI("AHB usage: input=0x%llx output=0x%llx input_copy=%d output_copy=%d",
+             static_cast<unsigned long long>(info.input_ahb_usage),
+             static_cast<unsigned long long>(info.output_ahb_usage), int(info.input_copy),
+             int(info.output_copy));
         for (int i = 0; i < 2; ++i) {
             inputs[i] = allocateBuffer(width, height, uint64_t(info.input_ahb_usage), "input",
-                                       true);
+                                       true, lastError);
             if (inputs[i] == nullptr) {
-                lastError = "could not allocate the input AHardwareBuffer";
+                if (lastError.empty()) {
+                    lastError = "could not allocate the input AHardwareBuffer";
+                }
                 return false;
             }
         }
         for (int i = 0; i < generation; ++i) {
             outputs[i] = allocateBuffer(width, height, uint64_t(info.output_ahb_usage), "output",
-                                        false);
+                                        false, lastError);
             if (outputs[i] == nullptr) {
-                lastError = "could not allocate the output AHardwareBuffer";
+                if (lastError.empty()) {
+                    lastError = "could not allocate the output AHardwareBuffer";
+                }
                 return false;
             }
         }
@@ -371,6 +411,12 @@ struct Engine {
             lastError = std::string("bb_lsfg_create_context: ") + error;
             LOGE("%s", lastError.c_str());
             return false;
+        }
+        if (diagnostics != nullptr) {
+            char text[1024]{};
+            if (diagnostics(text, sizeof(text)) == 0) {
+                LOGI("diagnostics: %s", text);
+            }
         }
         initialized.store(true);
         return true;

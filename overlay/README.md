@@ -58,7 +58,11 @@ on the ongoing notification.
   window's exclusion flag.
 - The JNI engine (`src/main/cpp/overlay_jni.cpp`) `dlopen`s `libbloodframe.so`, initializes
   `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` on the host's own Vulkan driver, and
-  allocates the two input and N output `AHardwareBuffer`s with the usage the library reports.
+  allocates the two input and N output `AHardwareBuffer`s with the usage the library reports. The
+  output usage includes `AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER` (Vulkan associates it with storage
+  images), which `AHardwareBuffer` only allows with `AHARDWAREBUFFER_FORMAT_BLOB`; v7 clears that bit
+  and allocates the RGBA8 outputs as tiled sampled/color images, which the driver imports for the
+  storage usage. Every rejected combination is logged with its allocator status.
 - The overlay window also sets `PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED` (1 << 1, the flag AOSP's
   own `OverlayDisplayWindow` uses). A window added by a service is not hardware accelerated by
   default, and a `TextureView` without a hardware layer draws nothing — the overlay stayed black
