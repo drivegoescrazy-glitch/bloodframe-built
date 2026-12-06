@@ -50,12 +50,17 @@ on the ongoing notification.
 - Every captured `HardwareBuffer` goes to `libbhoverlay.so` (`Native.onCapture`); only the newest one
   is kept.
 - The overlay is a `TextureView` in a `TYPE_APPLICATION_OVERLAY` window. Before it is added, the
-  service sets `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` (API 31+) on the window params; once the
-  window is attached it marks the root `SurfaceControl` with the hidden
-  `SurfaceControl.Transaction#setSkipScreenshot(true)`. SurfaceFlinger still draws it on the
-  physical display but skips it when composing the MediaProjection VirtualDisplay. A TextureView is
-  used rather than a SurfaceView because a child SurfaceView surface would not inherit the
-  window's exclusion flag.
+  service sets the hidden `PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED` on the window params (a service
+  window is not accelerated by default, and an accelerated TextureView is what draws at all). Once
+  the window is attached it marks the window's root `SurfaceControl` with the hidden
+  `SurfaceControl.Transaction#setSkipScreenshot(false, true)`. SurfaceFlinger still draws it on the
+  physical display but skips it when composing the MediaProjection VirtualDisplay. Android 12-13
+  have no `PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE` (0x80000 is a system flag there), and both
+  `getSurfaceControl()` and `setSkipScreenshot()` are non-SDK members that an app targeting 34
+  cannot reach; the service therefore widens the runtime's hidden-API exemptions first. If that
+  fails, the service stops with an explanation instead of feeding the overlay into its own capture.
+  A TextureView is used rather than a SurfaceView because a child SurfaceView surface would not
+  inherit the window's exclusion flag.
 - The JNI engine (`src/main/cpp/overlay_jni.cpp`) `dlopen`s `libbloodframe.so`, initializes
   `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` on the host's own Vulkan driver, and
   allocates the two input and N output `AHardwareBuffer`s with the usage the library reports. The
@@ -75,8 +80,12 @@ on the ongoing notification.
   `last-crash.txt` and shown there after a restart.
 - The render thread copies each captured frame into the alternating input buffer with GLES
   (`eglGetNativeClientBufferANDROID` + `eglCreateImageKHR`), calls `bb_lsfg_present` and
-  `bb_lsfg_wait`, then queues the real frame followed by the generated outputs, spaced evenly over
-  the capture interval and drawn one per vsync into the overlay's `TextureView` surface.
+  `bb_lsfg_wait`, then queues the generated outputs followed by the real frame, spaced evenly over
+  the capture interval and drawn one per vsync into the overlay's `TextureView` surface. The
+  generated frames interpolate between the previous and the current capture, so they have to be
+  shown *before* the current frame; the reverse order steps time backwards every interval, which
+  looks like a rippling water effect and makes the picture appear frozen. A batch whose
+  `bb_lsfg_wait` fails is dropped rather than displayed half-written.
 
 ## Building
 

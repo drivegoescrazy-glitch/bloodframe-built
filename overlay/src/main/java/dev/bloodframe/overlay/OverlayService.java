@@ -64,7 +64,7 @@ public final class OverlayService extends Service {
     private static final int NOTIFICATION_ID = 1;
     /** WindowManager.LayoutParams private flag 1 << 1, set by AOSP's own OverlayDisplayWindow. */
     private static final int PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED = 0x00000002;
-    private static final int PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE = 0x00080000;
+    private static boolean hiddenApisExempted;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -118,9 +118,42 @@ public final class OverlayService extends Service {
         }
     };
 
+    /**
+     * Android 12-13 have no public way to keep one window out of a whole-screen capture. The only
+     * mechanism is the hidden SurfaceControl.Transaction#setSkipScreenshot together with the hidden
+     * ViewRootImpl#getSurfaceControl, and both are on the non-SDK blocklist for an app targeting
+     * API 34: the reflective lookups throw and the overlay ends up inside its own capture, which
+     * shows up as a rippling feedback loop with a frozen-looking screen. Widening the runtime's
+     * hidden-API exemptions first (the standard VMRuntime trick) is what makes the exclusion work on
+     * stock Android 12-13. If it fails, applySkipScreenshot() fails too and the service stops with an
+     * explanation rather than showing the loop.
+     */
+    private static void exemptHiddenApis() {
+        if (hiddenApisExempted) {
+            return;
+        }
+        hiddenApisExempted = true;
+        try {
+            Method forName = Class.class.getDeclaredMethod("forName", String.class);
+            Method getDeclaredMethod = Class.class.getDeclaredMethod("getDeclaredMethod",
+                    String.class, Class[].class);
+            Class<?> vmRuntimeClass = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+            Method getRuntime = (Method) getDeclaredMethod.invoke(vmRuntimeClass, "getRuntime",
+                    new Class<?>[0]);
+            Object runtime = getRuntime.invoke(null);
+            Method setExemptions = (Method) getDeclaredMethod.invoke(vmRuntimeClass,
+                    "setHiddenApiExemptions", new Class<?>[]{String[].class});
+            setExemptions.invoke(runtime, (Object) new String[]{"L"});
+            android.util.Log.i("bhoverlay", "hidden API exemptions widened");
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "could not widen hidden API access", t);
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        exemptHiddenApis();
         NotificationManager manager = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel(CHANNEL, "Frame generation",
                 NotificationManager.IMPORTANCE_LOW);
@@ -197,6 +230,7 @@ public final class OverlayService extends Service {
         height = metrics.heightPixels & ~1;
         int dpi = metrics.densityDpi;
 
+        exemptHiddenApis();
         String modelPath = ModelFetcher.modelDir(this).getAbsolutePath();
         if (!Native.init(modelPath, width, height, generation, flow, performance, fp16)) {
             String detail = Native.lastError();
@@ -283,7 +317,7 @@ public final class OverlayService extends Service {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         params.preferredDisplayModeId = bestMode(windowManager.getDefaultDisplay());
 
-        boolean flagApplied = applyPrivateFlags(params);
+        applyForceHardwareAccelerated(params);
 
         overlayTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
@@ -362,15 +396,13 @@ public final class OverlayService extends Service {
         for (int delay : new int[]{50, 200, 600, 1200}) {
             mainHandler.postDelayed(() -> applySkipScreenshot(overlayRoot), delay);
         }
-        if (flagApplied) {
-            captureExclusionOk = true;
-        }
         if (Build.VERSION.SDK_INT < 34) {
             // Without exclusion the capture sees this overlay and feeds it back into itself forever.
             mainHandler.postDelayed(() -> {
                 if (running && !captureExclusionOk) {
-                    lastStatus = "this device blocks excluding the overlay from whole-screen capture, "
-                            + "so frame generation would feed back into itself";
+                    lastStatus = "this device blocks excluding the overlay from whole-screen capture "
+                            + "(the hidden setSkipScreenshot call is unavailable), so generation "
+                            + "would feed the overlay back into itself";
                     Toast.makeText(this, lastStatus, Toast.LENGTH_LONG).show();
                     stopSelf();
                 }
@@ -379,30 +411,23 @@ public final class OverlayService extends Service {
     }
 
     /**
-     * Private window flags set before the window is added:
-     *   - PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED (1 << 1): a window added by a service is not
-     *     hardware accelerated by default. A TextureView without a hardware layer draws nothing
-     *     (surfaceTexture logs a warning and shows black), which is what made generation appear to
-     *     fail on the AYN Thor. AOSP's own OverlayDisplayWindow sets the same flag for this reason.
-     *   - PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE (0x00080000, API 31+): keeps the window out of a
-     *     whole-screen VirtualDisplay.
-     * Returns whether the capture-exclusion flag was applied.
+     * PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED (1 << 1) on the window params before the window is
+     * added. A window added by a service is not hardware accelerated by default, and a TextureView
+     * without a hardware layer draws nothing (it logs a warning and stays black), which made
+     * generation look broken on the AYN Thor. AOSP's own OverlayDisplayWindow sets the same flag.
+     *
+     * Nothing else belongs here: Android 13 has no PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE (0x80000
+     * is a system flag there), so claiming exclusion from that field was a false positive. The real
+     * exclusion is applySkipScreenshot().
      */
-    private boolean applyPrivateFlags(WindowManager.LayoutParams params) {
-        boolean excluded = false;
+    private void applyForceHardwareAccelerated(WindowManager.LayoutParams params) {
         try {
             Field field = WindowManager.LayoutParams.class.getDeclaredField("privateFlags");
             field.setAccessible(true);
-            int value = field.getInt(params) | PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                value |= PRIVATE_FLAG_EXCLUDE_FROM_SCREEN_CAPTURE;
-                excluded = true;
-            }
-            field.setInt(params, value);
-        } catch (Throwable ignored) {
-            // The exclusion also comes from setSkipScreenshot; acceleration is lost only here.
+            field.setInt(params, field.getInt(params) | PRIVATE_FLAG_FORCE_HARDWARE_ACCELERATED);
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "could not force the overlay window to be accelerated", t);
         }
-        return excluded;
     }
 
     /**
@@ -411,50 +436,64 @@ public final class OverlayService extends Service {
      * VirtualDisplay (MediaProjection).
      */
     private boolean applySkipScreenshot(View view) {
+        SurfaceControl surfaceControl = windowSurfaceControl(view);
+        if (surfaceControl == null) {
+            return false;
+        }
+        try {
+            SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
+            Method method = findMethod(SurfaceControl.Transaction.class, "setSkipScreenshot",
+                    SurfaceControl.class, boolean.class);
+            if (method != null) {
+                method.invoke(transaction, surfaceControl, true);
+            } else {
+                // Android 14 shape of the hidden call.
+                method = findMethod(SurfaceControl.Transaction.class, "setSkipScreenshot",
+                        boolean.class);
+                if (method == null) {
+                    return false;
+                }
+                method.invoke(transaction, true);
+            }
+            transaction.apply();
+            captureExclusionOk = true;
+            android.util.Log.i("bhoverlay", "overlay excluded from screen capture");
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "setSkipScreenshot failed", t);
+            return false;
+        }
+    }
+
+    /** The SurfaceControl of the window this view is in: getSurfaceControl(), else the field. */
+    private SurfaceControl windowSurfaceControl(View view) {
         try {
             Object viewRootImpl = invokeHidden(view, "getViewRootImpl");
             if (viewRootImpl == null) {
-                return false;
+                return null;
             }
-            SurfaceControl surfaceControl = null;
-            try {
-                Object value = invokeHidden(viewRootImpl, "getSurfaceControl");
-                if (value instanceof SurfaceControl) {
-                    surfaceControl = (SurfaceControl) value;
-                }
-            } catch (Throwable ignored) {
-                // fall through to the field search
+            Object value = invokeHidden(viewRootImpl, "getSurfaceControl");
+            if (value instanceof SurfaceControl && ((SurfaceControl) value).isValid()) {
+                return (SurfaceControl) value;
             }
-            if (surfaceControl == null) {
-                Class<?> type = viewRootImpl.getClass();
-                while (type != null && surfaceControl == null) {
-                    for (Field field : type.getDeclaredFields()) {
-                        if (SurfaceControl.class.isAssignableFrom(field.getType())) {
-                            field.setAccessible(true);
-                            Object value = field.get(viewRootImpl);
-                            if (value instanceof SurfaceControl) {
-                                surfaceControl = (SurfaceControl) value;
-                                break;
-                            }
+            Class<?> type = viewRootImpl.getClass();
+            while (type != null) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (SurfaceControl.class.isAssignableFrom(field.getType())) {
+                        field.setAccessible(true);
+                        Object candidate = field.get(viewRootImpl);
+                        if (candidate instanceof SurfaceControl
+                                && ((SurfaceControl) candidate).isValid()) {
+                            return (SurfaceControl) candidate;
                         }
                     }
-                    type = type.getSuperclass();
                 }
+                type = type.getSuperclass();
             }
-            if (surfaceControl == null) {
-                return false;
-            }
-            SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
-            Method method = SurfaceControl.Transaction.class.getDeclaredMethod(
-                    "setSkipScreenshot", SurfaceControl.class, boolean.class);
-            method.setAccessible(true);
-            method.invoke(transaction, surfaceControl, true);
-            transaction.apply();
-            captureExclusionOk = true;
-            return true;
-        } catch (Throwable ignored) {
-            return false;
+        } catch (Throwable t) {
+            android.util.Log.w("bhoverlay", "could not reach the window SurfaceControl", t);
         }
+        return null;
     }
 
     /**

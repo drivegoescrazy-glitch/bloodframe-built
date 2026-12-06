@@ -269,6 +269,7 @@ struct Engine {
         frameHeight = height;
         lastError.clear();
         initialized.store(false);
+        inputIndex = 0;
         if (!loadLibrary()) {
             return false;
         }
@@ -571,6 +572,7 @@ struct Engine {
             return;
         }
         const double now = nowSeconds();
+        const bool firstBatch = lastCapture <= 0;
         captureTex = importBuffer(buffer, &captureImage);
         AHardwareBuffer_release(buffer);
         if (captureTex == 0) {
@@ -605,13 +607,18 @@ struct Engine {
             LOGE("%s", lastError.c_str());
             return;
         }
+        // The generated frames are only valid once the batch finished; sampling an output that is
+        // still being written shows partial frames, which warps like moving water.
+        bool outputsReady = true;
         if (output.gpu_synced) {
             try {
                 if (wait(context, 5000000000ull) != 0) {
-                    LOGE("bb_lsfg_wait timed out");
+                    LOGE("bb_lsfg_wait timed out; dropping this batch's generated frames");
+                    outputsReady = false;
                 }
             } catch (...) {
-                LOGE("bb_lsfg_wait threw");
+                LOGE("bb_lsfg_wait threw; dropping this batch's generated frames");
+                outputsReady = false;
             }
             for (int fd : output.out_ready_fd) {
                 if (fd >= 0) {
@@ -622,12 +629,22 @@ struct Engine {
                 close(output.batch_complete_fd);
             }
         }
+        if (!outputsReady) {
+            // Still hand the real frame over, so the picture never stalls on the library's output.
+            queue.clear();
+            queue.push_back(inputTex[index]);
+            return;
+        }
 
+        // The outputs interpolate between the previous capture and this one, so they belong before
+        // this frame in time. Drawing the newest frame first and the generated frames after it
+        // stepped time backwards every interval: that ripple is the "water effect" and makes the
+        // picture look frozen.
         queue.clear();
-        queue.push_back(inputTex[index]);
         for (int i = 0; i < generation; ++i) {
             queue.push_back(outputTex[i]);
         }
+        queue.push_back(inputTex[index]);
         double interval = lastCapture > 0 ? now - lastCapture : 1.0 / 30.0;
         lastCapture = now;
         if (interval < 1.0 / 144.0) {
@@ -639,6 +656,10 @@ struct Engine {
         spacing = interval / double(generation + 1);
         nextDeadline = now;
         mustDraw = true;
+        if (firstBatch) {
+            LOGI("first batch: gpu_synced=%d outputs=%d size=%dx%d spacing=%.2fms",
+                 output.gpu_synced ? 1 : 0, generation, frameWidth, frameHeight, spacing * 1000.0);
+        }
     }
 
     void renderLoop() {
