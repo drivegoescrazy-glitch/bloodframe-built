@@ -24,3 +24,6 @@ Lossless.dll
 *.spv
 *.dxbc
 *.cache
+
+# overlay app build output
+overlay/out/

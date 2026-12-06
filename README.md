@@ -150,6 +150,14 @@ With CMake directly:
       -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release
     cmake --build build --target bloodframe
 
+## The overlay app (APK)
+
+`overlay/` is a standalone Android 14+ app that puts frame generation around another app without
+injecting into it: MediaProjection single-app capture, the MAKO-FG backend behind the same C API,
+and a fullscreen non-touchable overlay that re-times the result at the display's refresh rate. The
+MAKO-FG model is downloaded and verified on first run, never bundled. See
+[overlay/README.md](overlay/README.md) for the setup steps, the build and the limitations.
+
 ## Credits and licence
 
 Bloodframe is based on **lsfg-vk 1.0 by PancakeTAS** (MIT), via **GameNative's Android fork by Ragnarok93**

@@ -1,0 +1,763 @@
+// Bloodframe Overlay: the native half of the app.
+//
+// It dlopen()s libbloodframe.so (the release artifact), initializes the experimental MAKO-FG backend
+// on the host's own Vulkan driver, allocates the AHardwareBuffers the C API asks for, copies each
+// captured frame from MediaProjection into the alternating input buffers with GLES, calls
+// bb_lsfg_present + bb_lsfg_wait, and draws the real frame and the generated frames into the overlay
+// surface at the display's refresh rate.
+//
+// Everything GL happens on one render thread; the Java capture callback only hands over a reference
+// to the captured AHardwareBuffer (latest one wins).
+#include <jni.h>
+
+#include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+
+#include <vulkan/vulkan.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "bb_lsfg.h"
+
+#define LOG_TAG "bhoverlay"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+// The overlay samples the AHardwareBuffer as a GL texture. If the picture comes out upside down on a
+// device, this is the one line to flip.
+constexpr bool kFlipDisplay = true;
+
+constexpr uint64_t kGpuSampled = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+constexpr uint64_t kGpuFramebuffer = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+
+double nowSeconds() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
+}
+
+const char* kVertexShader =
+        "#version 300 es\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out vec2 uv;\n"
+        "uniform float flip;\n"
+        "void main() {\n"
+        "  vec2 centred = pos * 0.5 + 0.5;\n"
+        "  uv = vec2(centred.x, flip > 0.5 ? 1.0 - centred.y : centred.y);\n"
+        "  gl_Position = vec4(pos, 0.0, 1.0);\n"
+        "}\n";
+
+const char* kFragmentShader =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "uniform sampler2D tex;\n"
+        "in vec2 uv;\n"
+        "out vec4 colour;\n"
+        "void main() {\n"
+        "  colour = texture(tex, uv);\n"
+        "}\n";
+
+GLuint compileShader(GLenum type, const char* source) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[512]{};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        LOGE("shader compile failed: %s", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+GLuint buildProgram() {
+    GLuint vertex = compileShader(GL_VERTEX_SHADER, kVertexShader);
+    GLuint fragment = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+    if (vertex == 0 || fragment == 0) {
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[512]{};
+        glGetProgramInfoLog(program, sizeof(log), nullptr, log);
+        LOGE("program link failed: %s", log);
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
+AHardwareBuffer* allocateBuffer(int width, int height, uint64_t usage, const char* what) {
+    // The library reports the usage it needs; GL needs sampled (and, for the inputs, framebuffer) on
+    // top of that. Fall back to the plain request if a device rejects the combination.
+    const uint64_t candidates[] = {usage | kGpuSampled | kGpuFramebuffer, usage | kGpuSampled, usage};
+    for (uint64_t candidate : candidates) {
+        AHardwareBuffer_Desc desc{};
+        desc.width = uint32_t(width);
+        desc.height = uint32_t(height);
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = candidate;
+        AHardwareBuffer* buffer = nullptr;
+        if (AHardwareBuffer_allocate(&desc, &buffer) == 0) {
+            LOGI("allocated %s %dx%d usage=0x%llx", what, width, height,
+                 static_cast<unsigned long long>(candidate));
+            return buffer;
+        }
+    }
+    LOGE("could not allocate the %s AHardwareBuffer", what);
+    return nullptr;
+}
+
+struct Engine {
+    // libbloodframe.so
+    void* library = nullptr;
+    int (*initV2)(const BbLsfgConfigV2*, BbLsfgInfo*, char*, size_t) = nullptr;
+    int (*createContext)(AHardwareBuffer*, AHardwareBuffer*, AHardwareBuffer* const*, uint32_t,
+                         uint32_t, uint32_t, int32_t, char*, size_t) = nullptr;
+    int (*present)(int, int, uint32_t, BbLsfgPresent*, char*, size_t) = nullptr;
+    int (*wait)(int, uint64_t) = nullptr;
+    void (*destroyContext)(int) = nullptr;
+    void (*shutdownLib)() = nullptr;
+    int (*diagnostics)(char*, size_t) = nullptr;
+    int (*backend)() = nullptr;
+
+    int context = -1;
+    int generation = 1;
+    int frameWidth = 0;
+    int frameHeight = 0;
+    int inputIndex = 0;
+    AHardwareBuffer* inputs[2]{};
+    AHardwareBuffer* outputs[3]{};
+
+    // GL / EGL (render thread only)
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLContext glContext = EGL_NO_CONTEXT;
+    EGLSurface surface = EGL_NO_SURFACE;
+    ANativeWindow* window = nullptr;
+    GLuint program = 0;
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    GLint flipLocation = -1;
+    GLint textureLocation = -1;
+    GLuint inputTex[2]{};
+    EGLImageKHR inputImage[2]{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+    GLuint inputFbo[2]{};
+    GLuint outputTex[3]{};
+    EGLImageKHR outputImage[3]{EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+    GLuint captureTex = 0;
+    EGLImageKHR captureImage = EGL_NO_IMAGE_KHR;
+    GLuint lastTex = 0;
+    std::vector<GLuint> queue;
+    double nextDeadline = 0;
+    double spacing = 0;
+    double lastCapture = 0;
+    bool mustDraw = true;
+
+    // EGL entry points
+    PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC getNativeClientBuffer = nullptr;
+    PFNEGLCREATEIMAGEKHRPROC createImage = nullptr;
+    PFNEGLDESTROYIMAGEKHRPROC destroyImage = nullptr;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC imageTargetTexture = nullptr;
+
+    // Threading
+    std::thread renderThread;
+    std::atomic<bool> running{false};
+    std::mutex surfaceMutex;
+    ANativeWindow* nextWindow = nullptr;
+    bool clearRequested = false;
+    std::mutex captureMutex;
+    AHardwareBuffer* pendingCapture = nullptr;
+
+    bool loadLibrary() {
+        library = dlopen("libbloodframe.so", RTLD_NOW | RTLD_LOCAL);
+        if (library == nullptr) {
+            LOGE("dlopen(libbloodframe.so): %s", dlerror());
+            return false;
+        }
+        initV2 = reinterpret_cast<decltype(initV2)>(dlsym(library, "bb_lsfg_init_v2"));
+        createContext = reinterpret_cast<decltype(createContext)>(dlsym(library, "bb_lsfg_create_context"));
+        present = reinterpret_cast<decltype(present)>(dlsym(library, "bb_lsfg_present"));
+        wait = reinterpret_cast<decltype(wait)>(dlsym(library, "bb_lsfg_wait"));
+        destroyContext = reinterpret_cast<decltype(destroyContext)>(dlsym(library, "bb_lsfg_destroy_context"));
+        shutdownLib = reinterpret_cast<decltype(shutdownLib)>(dlsym(library, "bb_lsfg_shutdown"));
+        diagnostics = reinterpret_cast<decltype(diagnostics)>(dlsym(library, "bb_lsfg_diagnostics"));
+        backend = reinterpret_cast<decltype(backend)>(dlsym(library, "bb_lsfg_backend"));
+        return initV2 && createContext && present && wait && destroyContext && shutdownLib;
+    }
+
+    bool initialize(const char* modelPath, int width, int height, int generations, float flowScale,
+                    int performance, int fp16) {
+        generation = generations < 1 ? 1 : (generations > 3 ? 3 : generations);
+        frameWidth = width;
+        frameHeight = height;
+        if (!loadLibrary()) {
+            return false;
+        }
+
+        // The library creates its own VkInstance/VkDevice through the host's entry point and matches
+        // the physical device by UUID, so read the identifiers from a temporary instance.
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_1;
+        VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        instanceInfo.pApplicationInfo = &app;
+        VkInstance instance = VK_NULL_HANDLE;
+        uint8_t deviceUuid[16]{};
+        uint8_t driverUuid[16]{};
+        if (vkCreateInstance(&instanceInfo, nullptr, &instance) != VK_SUCCESS) {
+            LOGE("host VkInstance creation failed");
+            return false;
+        }
+        uint32_t count = 0;
+        vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        if (count == 0) {
+            vkDestroyInstance(instance, nullptr);
+            LOGE("no Vulkan physical device");
+            return false;
+        }
+        std::vector<VkPhysicalDevice> devices(count);
+        vkEnumeratePhysicalDevices(instance, &count, devices.data());
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &ids;
+        vkGetPhysicalDeviceProperties2(devices[0], &properties);
+        std::memcpy(deviceUuid, ids.deviceUUID, 16);
+        std::memcpy(driverUuid, ids.driverUUID, 16);
+        LOGI("host device: %s", properties.properties.deviceName);
+        vkDestroyInstance(instance, nullptr);
+
+        BbLsfgConfigV2 config{};
+        config.struct_size = sizeof(config);
+        config.version = BB_LSFG_CONFIG_VERSION;
+        config.backend = BB_LSFG_BACKEND_MAKO_EXPERIMENTAL;
+        config.config.vk_get_instance_proc_addr = reinterpret_cast<void*>(&vkGetInstanceProcAddr);
+        config.config.dll_path = nullptr;
+        std::memcpy(config.config.device_uuid, deviceUuid, 16);
+        std::memcpy(config.config.driver_uuid, driverUuid, 16);
+        config.config.flow_scale = flowScale;
+        config.config.performance = performance;
+        config.config.generation_count = generation;
+        config.config.shared_format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        config.config.hdr = 0;
+        config.config.fp16 = fp16;
+        config.model_path = modelPath;
+
+        BbLsfgInfo info{};
+        char error[1024]{};
+        if (initV2(&config, &info, error, sizeof(error)) != 0) {
+            LOGE("bb_lsfg_init_v2: %s", error);
+            return false;
+        }
+        LOGI("MAKO initialized: sync_fd_ok=%d input_copy=%d output_copy=%d", info.sync_fd_ok,
+             info.input_copy, info.output_copy);
+
+        for (int i = 0; i < 2; ++i) {
+            inputs[i] = allocateBuffer(width, height, uint64_t(info.input_ahb_usage), "input");
+            if (inputs[i] == nullptr) {
+                return false;
+            }
+        }
+        for (int i = 0; i < generation; ++i) {
+            outputs[i] = allocateBuffer(width, height, uint64_t(info.output_ahb_usage), "output");
+            if (outputs[i] == nullptr) {
+                return false;
+            }
+        }
+        context = createContext(inputs[0], inputs[1], outputs, uint32_t(generation), uint32_t(width),
+                                uint32_t(height), 37, error, sizeof(error));
+        if (context < 0) {
+            LOGE("bb_lsfg_create_context: %s", error);
+            return false;
+        }
+        return true;
+    }
+
+    bool ensureGl() {
+        if (display != EGL_NO_DISPLAY) {
+            return true;
+        }
+        if (window == nullptr) {
+            return false;
+        }
+        getNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+                eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+        createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+        destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+        imageTargetTexture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+                eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+        if (!getNativeClientBuffer || !createImage || !destroyImage || !imageTargetTexture) {
+            LOGE("required EGL/GL extensions are missing");
+            return false;
+        }
+
+        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+            LOGE("eglInitialize failed: 0x%x", eglGetError());
+            display = EGL_NO_DISPLAY;
+            return false;
+        }
+        const EGLint configAttribs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                                        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                                        EGL_ALPHA_SIZE, 8, EGL_NONE};
+        EGLConfig config = nullptr;
+        EGLint configCount = 0;
+        if (!eglChooseConfig(display, configAttribs, &config, 1, &configCount) || configCount == 0) {
+            LOGE("eglChooseConfig failed");
+            return false;
+        }
+        surface = eglCreateWindowSurface(display, config, window, nullptr);
+        const EGLint contextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+        glContext = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttribs);
+        if (surface == EGL_NO_SURFACE || glContext == EGL_NO_CONTEXT ||
+            !eglMakeCurrent(display, surface, surface, glContext)) {
+            LOGE("EGL surface/context setup failed: 0x%x", eglGetError());
+            return false;
+        }
+        eglSwapInterval(display, 1);
+        // The overlay is opaque and drawn at the display rate; request the surface's frame rate too.
+        eglSurfaceAttrib(display, surface, EGL_SWAP_BEHAVIOR, EGL_BUFFER_DESTROYED);
+
+        program = buildProgram();
+        if (program == 0) {
+            return false;
+        }
+        textureLocation = glGetUniformLocation(program, "tex");
+        flipLocation = glGetUniformLocation(program, "flip");
+        const float quad[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenBuffers(1, &vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+        for (int i = 0; i < 2; ++i) {
+            inputTex[i] = importBuffer(inputs[i], &inputImage[i]);
+            if (inputTex[i] == 0) {
+                return false;
+            }
+            glGenFramebuffers(1, &inputFbo[i]);
+            glBindFramebuffer(GL_FRAMEBUFFER, inputFbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, inputTex[i], 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                LOGE("input framebuffer %d incomplete", i);
+                return false;
+            }
+        }
+        for (int i = 0; i < generation; ++i) {
+            outputTex[i] = importBuffer(outputs[i], &outputImage[i]);
+            if (outputTex[i] == 0) {
+                return false;
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        mustDraw = true;
+        LOGI("GL ready: %dx%d", frameWidth, frameHeight);
+        return true;
+    }
+
+    GLuint importBuffer(AHardwareBuffer* buffer, EGLImageKHR* image) {
+        if (buffer == nullptr) {
+            return 0;
+        }
+        EGLClientBuffer client = getNativeClientBuffer(buffer);
+        if (client == nullptr) {
+            LOGE("eglGetNativeClientBufferANDROID failed");
+            return 0;
+        }
+        const EGLint attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+        *image = createImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client,
+                             const_cast<EGLint*>(attribs));
+        if (*image == EGL_NO_IMAGE_KHR) {
+            LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
+            return 0;
+        }
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        imageTargetTexture(GL_TEXTURE_2D, *image);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        GLenum glError = glGetError();
+        if (glError != GL_NO_ERROR) {
+            LOGE("glEGLImageTargetTexture2DOES: 0x%x", glError);
+            return 0;
+        }
+        return texture;
+    }
+
+    void draw(GLuint framebuffer, GLuint texture, int w, int h, bool flip) {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glViewport(0, 0, w, h);
+        glUseProgram(program);
+        glUniform1f(flipLocation, flip ? 1.0f : 0.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glUniform1i(textureLocation, 0);
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    void processCapture() {
+        AHardwareBuffer* buffer = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(captureMutex);
+            buffer = pendingCapture;
+            pendingCapture = nullptr;
+        }
+        if (buffer == nullptr || context < 0) {
+            if (buffer) {
+                AHardwareBuffer_release(buffer);
+            }
+            return;
+        }
+        const double now = nowSeconds();
+        captureTex = importBuffer(buffer, &captureImage);
+        AHardwareBuffer_release(buffer);
+        if (captureTex == 0) {
+            return;
+        }
+        const int index = inputIndex;
+        inputIndex ^= 1;
+        draw(inputFbo[index], captureTex, frameWidth, frameHeight, false);
+        glFinish();
+        // The captured buffer is not reused by the overlay after the copy.
+        glDeleteTextures(1, &captureTex);
+        destroyImage(display, captureImage);
+        captureTex = 0;
+        captureImage = EGL_NO_IMAGE_KHR;
+
+        BbLsfgPresent output{};
+        char error[512]{};
+        if (present(context, -1, uint32_t(generation), &output, error, sizeof(error)) != 0) {
+            LOGE("bb_lsfg_present: %s", error);
+            return;
+        }
+        if (output.gpu_synced) {
+            if (wait(context, 5000000000ull) != 0) {
+                LOGE("bb_lsfg_wait timed out");
+            }
+            for (int fd : output.out_ready_fd) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+            if (output.batch_complete_fd >= 0) {
+                close(output.batch_complete_fd);
+            }
+        }
+
+        queue.clear();
+        queue.push_back(inputTex[index]);
+        for (int i = 0; i < generation; ++i) {
+            queue.push_back(outputTex[i]);
+        }
+        double interval = lastCapture > 0 ? now - lastCapture : 1.0 / 30.0;
+        lastCapture = now;
+        if (interval < 1.0 / 144.0) {
+            interval = 1.0 / 120.0;
+        }
+        if (interval > 0.25) {
+            interval = 1.0 / 30.0;
+        }
+        spacing = interval / double(generation + 1);
+        nextDeadline = now;
+        mustDraw = true;
+    }
+
+    void renderLoop() {
+        while (running.load()) {
+            ANativeWindow* incoming = nullptr;
+            bool clear = false;
+            {
+                std::lock_guard<std::mutex> lock(surfaceMutex);
+                incoming = nextWindow;
+                nextWindow = nullptr;
+                clear = clearRequested;
+                clearRequested = false;
+            }
+            if (incoming != nullptr && !ensureGlFor(incoming)) {
+                LOGE("could not set up GL for the overlay surface");
+            }
+            if (clear) {
+                teardownGl();
+                if (window != nullptr) {
+                    ANativeWindow_release(window);
+                    window = nullptr;
+                }
+            }
+            if (display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            if (queue.empty()) {
+                processCapture();
+            }
+            const double now = nowSeconds();
+            if (!queue.empty() && now >= nextDeadline) {
+                GLuint texture = queue.front();
+                queue.erase(queue.begin());
+                draw(0, texture, frameWidth, frameHeight, kFlipDisplay);
+                eglSwapBuffers(display, surface);
+                lastTex = texture;
+                mustDraw = false;
+                nextDeadline += spacing;
+                if (nextDeadline < now) {
+                    nextDeadline = now + spacing;
+                }
+            } else if (queue.empty() && mustDraw && lastTex != 0) {
+                draw(0, lastTex, frameWidth, frameHeight, kFlipDisplay);
+                eglSwapBuffers(display, surface);
+                mustDraw = false;
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(queue.empty() ? 2000 : 400));
+            }
+        }
+        teardownGl();
+        if (window != nullptr) {
+            ANativeWindow_release(window);
+            window = nullptr;
+        }
+    }
+
+    bool ensureGlFor(ANativeWindow* incoming) {
+        if (window != nullptr) {
+            ANativeWindow_release(window);
+        }
+        window = incoming;
+        if (!ensureGl()) {
+            ANativeWindow_release(window);
+            window = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void teardownGl() {
+        if (display == EGL_NO_DISPLAY) {
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (inputTex[i] != 0) {
+                glDeleteTextures(1, &inputTex[i]);
+                inputTex[i] = 0;
+            }
+            if (inputImage[i] != EGL_NO_IMAGE_KHR) {
+                destroyImage(display, inputImage[i]);
+                inputImage[i] = EGL_NO_IMAGE_KHR;
+            }
+            if (inputFbo[i] != 0) {
+                glDeleteFramebuffers(1, &inputFbo[i]);
+                inputFbo[i] = 0;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (outputTex[i] != 0) {
+                glDeleteTextures(1, &outputTex[i]);
+                outputTex[i] = 0;
+            }
+            if (outputImage[i] != EGL_NO_IMAGE_KHR) {
+                destroyImage(display, outputImage[i]);
+                outputImage[i] = EGL_NO_IMAGE_KHR;
+            }
+        }
+        if (captureTex != 0) {
+            glDeleteTextures(1, &captureTex);
+            captureTex = 0;
+        }
+        if (captureImage != EGL_NO_IMAGE_KHR) {
+            destroyImage(display, captureImage);
+            captureImage = EGL_NO_IMAGE_KHR;
+        }
+        if (program != 0) {
+            glDeleteProgram(program);
+            program = 0;
+        }
+        if (vbo != 0) {
+            glDeleteBuffers(1, &vbo);
+            vbo = 0;
+        }
+        if (vao != 0) {
+            glDeleteVertexArrays(1, &vao);
+            vao = 0;
+        }
+        queue.clear();
+        lastTex = 0;
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (surface != EGL_NO_SURFACE) {
+            eglDestroySurface(display, surface);
+            surface = EGL_NO_SURFACE;
+        }
+        if (glContext != EGL_NO_CONTEXT) {
+            eglDestroyContext(display, glContext);
+            glContext = EGL_NO_CONTEXT;
+        }
+        eglTerminate(display);
+        display = EGL_NO_DISPLAY;
+    }
+
+    void releaseAll() {
+        if (running.load()) {
+            running.store(false);
+            if (renderThread.joinable()) {
+                renderThread.join();
+            }
+        }
+        if (context >= 0) {
+            destroyContext(context);
+            context = -1;
+        }
+        if (shutdownLib) {
+            shutdownLib();
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (inputs[i]) {
+                AHardwareBuffer_release(inputs[i]);
+                inputs[i] = nullptr;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (outputs[i]) {
+                AHardwareBuffer_release(outputs[i]);
+                outputs[i] = nullptr;
+            }
+        }
+        if (pendingCapture) {
+            std::lock_guard<std::mutex> lock(captureMutex);
+            if (pendingCapture) {
+                AHardwareBuffer_release(pendingCapture);
+                pendingCapture = nullptr;
+            }
+        }
+        if (library) {
+            dlclose(library);
+            library = nullptr;
+        }
+    }
+};
+
+Engine engine;
+std::mutex engineLock;
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_dev_bloodframe_overlay_Native_init(JNIEnv* env, jclass, jstring modelPath, jint width,
+                                        jint height, jint generation, jfloat flowScale,
+                                        jint performance, jint fp16) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    if (modelPath == nullptr) {
+        return JNI_FALSE;
+    }
+    const char* path = env->GetStringUTFChars(modelPath, nullptr);
+    bool ok = engine.initialize(path, width, height, generation, flowScale, performance, fp16);
+    env->ReleaseStringUTFChars(modelPath, path);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_bloodframe_overlay_Native_setSurface(JNIEnv* env, jclass, jobject surface, jint width,
+                                              jint height) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    if (surface == nullptr) {
+        return;
+    }
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (window == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> surfaceLock(engine.surfaceMutex);
+        if (engine.nextWindow != nullptr) {
+            ANativeWindow_release(engine.nextWindow);
+        }
+        engine.nextWindow = window;
+        engine.clearRequested = false;
+    }
+    if (!engine.running.exchange(true)) {
+        engine.renderThread = std::thread([] { engine.renderLoop(); });
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_bloodframe_overlay_Native_clearSurface(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    {
+        std::lock_guard<std::mutex> surfaceLock(engine.surfaceMutex);
+        engine.clearRequested = true;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_bloodframe_overlay_Native_onCapture(JNIEnv* env, jclass, jobject buffer, jlong) {
+    if (buffer == nullptr) {
+        return;
+    }
+    AHardwareBuffer* nativeBuffer = AHardwareBuffer_fromHardwareBuffer(env, buffer);
+    if (nativeBuffer == nullptr) {
+        return;
+    }
+    AHardwareBuffer_acquire(nativeBuffer);
+    std::lock_guard<std::mutex> lock(engine.captureMutex);
+    if (engine.pendingCapture != nullptr) {
+        AHardwareBuffer_release(engine.pendingCapture);
+    }
+    engine.pendingCapture = nativeBuffer;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_bloodframe_overlay_Native_diagnostics(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    char text[1024]{};
+    if (engine.diagnostics == nullptr || engine.diagnostics(text, sizeof(text)) != 0) {
+        return env->NewStringUTF("not initialized");
+    }
+    return env->NewStringUTF(text);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_bloodframe_overlay_Native_shutdown(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(engineLock);
+    engine.releaseAll();
+}
+
+} // extern "C"
