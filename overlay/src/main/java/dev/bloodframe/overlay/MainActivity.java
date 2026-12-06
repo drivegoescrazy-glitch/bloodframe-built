@@ -3,36 +3,54 @@ package dev.bloodframe.overlay;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * Setup screen: draw-over-apps permission, the external MAKO-FG model, and the media projection
- * consent. The actual work happens in {@link OverlayService}.
+ * Setup screen: draw-over-apps permission, the external MAKO-FG model, the target app, and the media
+ * projection consent. The actual work happens in {@link OverlayService}.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_CAPTURE = 1001;
     private static final int REQ_OVERLAY = 1002;
 
     private TextView status;
+    private Spinner appSpinner;
+    private final List<String> appLabels = new ArrayList<>();
+    private final List<String> appPackages = new ArrayList<>();
+    private String targetPackage;
     private int generationCount = 1; // 1 => 2x, 2 => 3x, 3 => 4x
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -49,11 +67,12 @@ public final class MainActivity extends Activity {
         about.setText("Generates frames for another app through MediaProjection and a fullscreen "
                 + "non-touchable overlay, using the MAKO-FG backend of libbloodframe.so. It does not "
                 + "inject into or modify the captured app.\n\n"
+                + "Select the app you want below; Start opens it and begins generation. Android's "
+                + "capture dialog must confirm the target, so choose the same app there. The overlay "
+                + "never takes touches: scrolling, taps and gestures still reach the app underneath.\n\n"
                 + "Frame generation requires Android 14+ (single-app capture). This APK installs on "
                 + "Android 10+ so older devices no longer fail with “There was a problem parsing the "
-                + "package”; on those it opens and explains that it cannot run. On Android 14+, in the "
-                + "capture dialog choose “A single app” and pick the game (whole-screen capture would "
-                + "record this overlay itself). Touch input still reaches the game underneath.");
+                + "package”; on those it opens and explains that it cannot run.");
         about.setTextSize(14);
         about.setPadding(0, pad / 2, 0, pad);
         root.addView(about);
@@ -65,6 +84,39 @@ public final class MainActivity extends Activity {
 
         root.addView(button("1. Allow drawing over other apps", v -> requestOverlay()));
         root.addView(button("2. Download MAKO-FG model (external, CC BY-NC 4.0)", v -> downloadModel()));
+
+        TextView appLabel = new TextView(this);
+        appLabel.setText("3. Target app (opened when generation starts)");
+        appLabel.setPadding(0, pad, 0, 0);
+        root.addView(appLabel);
+
+        appSpinner = new Spinner(this);
+        loadLaunchableApps();
+        ArrayAdapter<String> appAdapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, appLabels);
+        appAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        appSpinner.setAdapter(appAdapter);
+        appSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < appPackages.size()) {
+                    targetPackage = appPackages.get(position);
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        root.addView(appSpinner);
+
+        TextView captureNote = new TextView(this);
+        captureNote.setText("Android asks which app to capture in its own dialog; pick the app "
+                + "selected above. The overlay ignores touch, so you can scroll and tap in the app "
+                + "while frames are generated.");
+        captureNote.setTextSize(12);
+        captureNote.setPadding(0, pad / 2, 0, 0);
+        root.addView(captureNote);
 
         TextView multLabel = new TextView(this);
         multLabel.setText("Generated frames per real frame");
@@ -92,10 +144,11 @@ public final class MainActivity extends Activity {
         });
         root.addView(group);
 
-        root.addView(button("3. Start frame generation", v -> startCapture()));
+        root.addView(button("4. Start frame generation", v -> startCapture()));
         root.addView(button("Stop", v -> stopService(new Intent(this, OverlayService.class))));
 
-        setContentView(root);
+        scroll.addView(root);
+        setContentView(scroll);
 
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -115,6 +168,41 @@ public final class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setOnClickListener(listener);
         return button;
+    }
+
+    /** Every app with a launcher entry, so the user can pick the frame-generation target here. */
+    private void loadLaunchableApps() {
+        PackageManager manager = getPackageManager();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> resolved = manager.queryIntentActivities(launcher, 0);
+        List<String[]> apps = new ArrayList<>();
+        for (ResolveInfo info : resolved) {
+            String pkg = info.activityInfo.packageName;
+            if (pkg.equals(getPackageName())) {
+                continue;
+            }
+            boolean seen = false;
+            for (String[] existing : apps) {
+                if (existing[0].equals(pkg)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                apps.add(new String[]{pkg, info.loadLabel(manager).toString()});
+            }
+        }
+        apps.sort((a, b) -> a[1].compareToIgnoreCase(b[1]));
+        appLabels.clear();
+        appPackages.clear();
+        for (String[] app : apps) {
+            appPackages.add(app[0]);
+            appLabels.add(app[1]);
+        }
+        if (appLabels.isEmpty()) {
+            appLabels.add("(no launchable apps found)");
+            appPackages.add("");
+        }
     }
 
     private void updateStatus() {
@@ -164,6 +252,10 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
             return;
         }
+        if (targetPackage == null || targetPackage.isEmpty()) {
+            Toast.makeText(this, "Select a target app first", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Grant “display over other apps” first", Toast.LENGTH_LONG).show();
             requestOverlay();
@@ -179,6 +271,25 @@ public final class MainActivity extends Activity {
         startActivityForResult(
                 manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice()),
                 REQ_CAPTURE);
+    }
+
+    /** Brings the chosen app to the front once capture has started, so frames begin immediately. */
+    private void launchTarget() {
+        if (targetPackage == null || targetPackage.isEmpty()) {
+            return;
+        }
+        Intent launch = getPackageManager().getLaunchIntentForPackage(targetPackage);
+        if (launch == null) {
+            return;
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                startActivity(launch);
+            } catch (Exception ignored) {
+                // The app vanished between selection and start.
+            }
+        }, 600);
     }
 
     @Override
@@ -197,7 +308,8 @@ public final class MainActivity extends Activity {
                     .putExtra(OverlayService.EXTRA_PERFORMANCE, 1)
                     .putExtra(OverlayService.EXTRA_FP16, 0);
             startForegroundService(service);
-            Toast.makeText(this, "Frame generation started — switch to the captured app",
+            launchTarget();
+            Toast.makeText(this, "Frame generation started — opening the selected app",
                     Toast.LENGTH_LONG).show();
         } else if (requestCode == REQ_CAPTURE) {
             Toast.makeText(this, "Screen capture was not allowed", Toast.LENGTH_LONG).show();

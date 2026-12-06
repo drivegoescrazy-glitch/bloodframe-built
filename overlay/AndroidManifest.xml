@@ -5,8 +5,8 @@
      overlay re-times the result at the display's refresh rate. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.bloodframe.overlay"
-    android:versionCode="2"
-    android:versionName="2.0">
+    android:versionCode="3"
+    android:versionName="2.1">
 
     <!-- Installs on Android 10+ so older devices do not reject the APK with "There was a problem
          parsing the package"; the overlay itself still needs API 34 single-app capture and says so. -->
@@ -17,6 +17,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- The in-app target picker lists launcher entries and launches the chosen package. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <application
         android:label="Bloodframe Overlay"

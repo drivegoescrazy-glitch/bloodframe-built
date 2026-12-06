@@ -29,12 +29,12 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
 2. *Allow drawing over other apps* — grant it in Settings.
 3. *Download MAKO-FG model* — fetches the pinned Hugging Face revision from `assets/release.json`,
    checks every SHA-256, keeps the licence. Stored under the app's private files.
-4. Pick 2x, 3x or 4x.
-5. *Start frame generation*, then in the system capture dialog choose **A single app** and pick the
-   game. Switch to the game.
+4. Pick the target app in the list and 2x, 3x or 4x.
+5. *Start frame generation*; in the system capture dialog choose **A single app** and pick the same
+   app. The selected app is brought to the front automatically once capture starts.
 
-Touch input passes through the overlay to the game. To stop, use the app's *Stop* button or the
-notification.
+The overlay is added with `FLAG_NOT_TOUCHABLE`, so scrolling, taps and gestures pass through it to
+the game underneath. To stop, use the app's *Stop* button or the notification.
 
 ## How it works
 
