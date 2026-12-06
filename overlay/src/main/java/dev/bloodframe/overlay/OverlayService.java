@@ -113,6 +113,11 @@ public final class OverlayService extends Service implements SurfaceHolder.Callb
     }
 
     private void start(Intent intent) {
+        if (Build.VERSION.SDK_INT < 34) {
+            lastStatus = "frame generation needs Android 14+ (single-app capture)";
+            stopSelf();
+            return;
+        }
         MediaProjectionManager manager =
                 (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);

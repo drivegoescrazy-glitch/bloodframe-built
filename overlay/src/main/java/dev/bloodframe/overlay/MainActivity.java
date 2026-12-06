@@ -49,9 +49,11 @@ public final class MainActivity extends Activity {
         about.setText("Generates frames for another app through MediaProjection and a fullscreen "
                 + "non-touchable overlay, using the MAKO-FG backend of libbloodframe.so. It does not "
                 + "inject into or modify the captured app.\n\n"
-                + "Requires Android 14+. In the capture dialog choose “A single app” and pick the game "
-                + "(whole-screen capture would record this overlay itself). Touch input still reaches "
-                + "the game underneath.");
+                + "Frame generation requires Android 14+ (single-app capture). This APK installs on "
+                + "Android 10+ so older devices no longer fail with “There was a problem parsing the "
+                + "package”; on those it opens and explains that it cannot run. On Android 14+, in the "
+                + "capture dialog choose “A single app” and pick the game (whole-screen capture would "
+                + "record this overlay itself). Touch input still reaches the game underneath.");
         about.setTextSize(14);
         about.setPadding(0, pad / 2, 0, pad);
         root.addView(about);
@@ -120,7 +122,9 @@ public final class MainActivity extends Activity {
         boolean model = ModelFetcher.isInstalled(this);
         status.setText("Overlay permission: " + (overlay ? "granted" : "missing")
                 + "\nModel: " + (model ? "installed" : "not downloaded")
-                + "\n" + OverlayService.lastStatus);
+                + "\n" + (Build.VERSION.SDK_INT >= 34 ? OverlayService.lastStatus
+                        : "Frame generation needs Android 14+ (this device is Android "
+                                + Build.VERSION.RELEASE + ")"));
         status.setTextColor(overlay && model ? Color.parseColor("#2E7D32") : Color.parseColor("#B26A00"));
     }
 
@@ -153,6 +157,13 @@ public final class MainActivity extends Activity {
     }
 
     private void startCapture() {
+        if (Build.VERSION.SDK_INT < 34) {
+            String message = "Frame generation needs Android 14+ (single-app capture); this device is Android "
+                    + Build.VERSION.RELEASE;
+            status.setText(message);
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            return;
+        }
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Grant “display over other apps” first", Toast.LENGTH_LONG).show();
             requestOverlay();

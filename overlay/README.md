@@ -10,8 +10,11 @@ overlay keeps rendering and keeps receiving touch input; the overlay only replac
 
 ## Requirements
 
-- **Android 14 (API 34) or newer.** The overlay relies on the API 34 *single-app* screen capture. With
-  whole-screen capture the overlay would record itself, so the app insists on the per-app mode.
+- **Android 14 (API 34) or newer to generate frames.** The overlay relies on the API 34 *single-app*
+  screen capture; with whole-screen capture the overlay would record itself, so the app insists on
+  the per-app mode. The APK itself installs on Android 10+ (minSdk 29): on older releases it opens
+  and explains that it cannot run instead of failing with *"There was a problem parsing the
+  package"*.
 - A Vulkan driver on which the MAKO-FG backend runs (the same requirement as the library; see
   `docs/MAKO_FG_ANDROID.md`).
 - "Display over other apps" permission, screen-capture consent, and a one-time download of the
@@ -65,6 +68,10 @@ is passed. Needs NDK r27+, SDK platform 34 + build-tools 34, JDK 17, cmake, ninj
 
 ## Limitations
 
+- **Frame generation is Android 14+ only.** v1 declared `minSdkVersion 34`, so Android 13 and older
+  refused it with *"There was a problem parsing the package"*; v2 declares 29 and guards every API
+  34 call, so the APK installs everywhere it can, but the overlay still cannot capture a single app
+  before Android 14.
 - **Not tested on a device by the release build.** The capture → AHB → MAKO → GL path compiles, but
   the app has not been run on hardware by the person who built it; expect the first device run to
   need fixes (the vertical orientation of the overlay is one known thing: `kFlipDisplay` in

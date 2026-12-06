@@ -56,7 +56,7 @@ cp "$root/mako/release.json" "$out/assets/release.json"
 cmake=$(command -v cmake)
 "$cmake" -S "$src/src/main/cpp" -B "$out/native" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_shared \
     -DCMAKE_BUILD_TYPE=Release > "$out/cmake.log" 2>&1 ||
     { tail -40 "$out/cmake.log" >&2; exit 1; }
 "$cmake" --build "$out/native" -j "$jobs" >> "$out/cmake.log" 2>&1 ||
@@ -70,13 +70,13 @@ cp "$out/jni"/*.so "$out"/stage/lib/arm64-v8a/
 # Resources: none. The manifest and the assets are the whole app.
 "$build_tools/aapt2" link -o "$out/unsigned.apk" \
     --manifest "$src/AndroidManifest.xml" -I "$android_jar" \
-    --min-sdk-version 34 --target-sdk-version 34 \
+    --min-sdk-version 29 --target-sdk-version 34 \
     -A "$out/assets" --auto-add-overlay
 
 "$jdk/bin/javac" -nowarn -source 17 -target 17 -encoding UTF-8 \
     -classpath "$android_jar" -d "$out/classes" \
     $(find "$src/src/main/java" -name '*.java')
-"$build_tools/d8" --release --min-api 34 --lib "$android_jar" --output "$out/dex" \
+"$build_tools/d8" --release --min-api 29 --lib "$android_jar" --output "$out/dex" \
     $(find "$out/classes" -name '*.class')
 cp "$out/dex/classes.dex" "$out/stage/"
 
@@ -93,6 +93,7 @@ if [[ ! -f $keystore ]]; then
         -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
 fi
 "$build_tools/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
+    --min-sdk-version 29 --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
     --out "$out/bloodframe-overlay.apk" "$out/aligned.apk"
 "$build_tools/apksigner" verify "$out/bloodframe-overlay.apk"
 echo "Built $out/bloodframe-overlay.apk"

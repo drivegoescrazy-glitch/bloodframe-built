@@ -5,10 +5,12 @@
      overlay re-times the result at the display's refresh rate. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.bloodframe.overlay"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="2"
+    android:versionName="2.0">
 
-    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <!-- Installs on Android 10+ so older devices do not reject the APK with "There was a problem
+         parsing the package"; the overlay itself still needs API 34 single-app capture and says so. -->
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.INTERNET" />
